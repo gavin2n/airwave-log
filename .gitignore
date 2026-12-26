@@ -1,0 +1,30 @@
+# Build & IDE artifacts
+dsp-core/build/
+build/
+.gradle/
+android/.gradle/
+android/**/build/
+android/local.properties
+android/.idea/
+android/*.iml
+.cxx/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local runtime data
+server/data/
+*.db
+*.db-wal
+*.db-shm
+data/
+
+# OS & misc
+.DS_Store
+Thumbs.db
+*.swp
+.env

@@ -1,0 +1,32 @@
+services:
+  airwave-server:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    container_name: airwave-log
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    environment:
+      - AIRWAVE_DATA_DIR=/data
+      # Set a strong secret to require Bearer auth on /api/v1/sync/*
+      - AIRWAVE_API_TOKEN=${AIRWAVE_API_TOKEN:-}
+      # Set to 1 on first boot to explore UK Channel & Morocco Overland demo logs
+      - AIRWAVE_SEED_DEMO=${AIRWAVE_SEED_DEMO:-0}
+      # Optional external faster-whisper HTTP endpoint for heavy server re-transcription
+      # - AIRWAVE_WHISPER_URL=http://whisper:8000/v1/audio/transcriptions
+    volumes:
+      - airwave_data:/data
+
+  # Optional home NAS / GPU re-transcription sidecar:
+  # whisper:
+  #   image: fedirz/faster-whisper-server:latest-cpu
+  #   restart: unless-stopped
+  #   environment:
+  #     - WHISPER__MODEL=Systran/faster-whisper-small
+  #   volumes:
+  #     - whisper_cache:/root/.cache/huggingface
+
+volumes:
+  airwave_data:
+  # whisper_cache:

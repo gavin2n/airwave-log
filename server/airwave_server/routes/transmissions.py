@@ -1,0 +1,464 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+import mimetypes
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from xml.sax.saxutils import escape
+
+from fastapi import APIRouter, HTTPException, Query, Response, status
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel
+
+from airwave_server.db import get_audio_dir, get_conn
+from airwave_server.indexer import analyze_transmission, format_utc, parse_utc, sanitize_fts_query
+
+router = APIRouter(prefix="/api/v1", tags=["transmissions"])
+
+
+class TransmissionPatch(BaseModel):
+    starred: bool | None = None
+    notes: str | None = None
+    transcript: str | None = None
+
+
+def _row_to_dict(row: Any) -> dict[str, Any]:
+    d = dict(row)
+    d["entities"] = json.loads(d.pop("entities_json", "{}") or "{}")
+    d["keywords"] = json.loads(d.pop("keywords_json", "[]") or "[]")
+    d["starred"] = bool(d.get("starred", 0))
+    d["has_raw_audio"] = bool(d.get("raw_audio_path"))
+    d["has_denoised_audio"] = bool(d.get("denoised_audio_path"))
+    if d.get("denoised_audio_path"):
+        d["audio_url"] = f"/api/v1/transmissions/{d['id']}/audio?variant=denoised"
+    elif d.get("raw_audio_path"):
+        d["audio_url"] = f"/api/v1/transmissions/{d['id']}/audio?variant=raw"
+    else:
+        d["audio_url"] = None
+    return d
+
+
+def _build_filter_sql(
+    q: str | None = None,
+    min_lat: float | None = None,
+    max_lat: float | None = None,
+    min_lon: float | None = None,
+    max_lon: float | None = None,
+    start_utc: str | None = None,
+    end_utc: str | None = None,
+    min_freq_hz: int | None = None,
+    max_freq_hz: int | None = None,
+    band: str | None = None,
+    mode: str | None = None,
+    urgency: str | None = None,
+    trip_id: str | None = None,
+    starred: bool | None = None,
+) -> tuple[str, list[Any], bool]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    use_fts = False
+
+    if q and q.strip():
+        fts_q = sanitize_fts_query(q)
+        if fts_q:
+            use_fts = True
+            clauses.append("transmissions_fts MATCH ?")
+            params.append(fts_q)
+
+    if min_lat is not None:
+        clauses.append("t.lat >= ?")
+        params.append(min_lat)
+    if max_lat is not None:
+        clauses.append("t.lat <= ?")
+        params.append(max_lat)
+    if min_lon is not None:
+        clauses.append("t.lon >= ?")
+        params.append(min_lon)
+    if max_lon is not None:
+        clauses.append("t.lon <= ?")
+        params.append(max_lon)
+    if start_utc:
+        clauses.append("t.started_utc >= ?")
+        params.append(start_utc)
+    if end_utc:
+        clauses.append("t.started_utc <= ?")
+        params.append(end_utc)
+    if min_freq_hz is not None:
+        clauses.append("t.freq_hz >= ?")
+        params.append(min_freq_hz)
+    if max_freq_hz is not None:
+        clauses.append("t.freq_hz <= ?")
+        params.append(max_freq_hz)
+    if band and band.upper() != "ALL":
+        clauses.append("UPPER(t.band) = ?")
+        params.append(band.upper())
+    if mode and mode.upper() != "ALL":
+        clauses.append("UPPER(t.mode) = ?")
+        params.append(mode.upper())
+    if urgency and urgency.upper() != "ALL":
+        clauses.append("UPPER(t.urgency) = ?")
+        params.append(urgency.upper())
+    if trip_id and trip_id != "ALL":
+        clauses.append("t.trip_id = ?")
+        params.append(trip_id)
+    if starred is True:
+        clauses.append("t.starred = 1")
+
+    where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    return where_sql, params, use_fts
+
+
+@router.get("/transmissions")
+def list_transmissions(
+    q: str | None = None,
+    min_lat: float | None = None,
+    max_lat: float | None = None,
+    min_lon: float | None = None,
+    max_lon: float | None = None,
+    start_utc: str | None = None,
+    end_utc: str | None = None,
+    min_freq_hz: int | None = None,
+    max_freq_hz: int | None = None,
+    band: str | None = None,
+    mode: str | None = None,
+    urgency: str | None = None,
+    trip_id: str | None = None,
+    starred: bool | None = None,
+    limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    where_sql, params, use_fts = _build_filter_sql(
+        q, min_lat, max_lat, min_lon, max_lon, start_utc, end_utc,
+        min_freq_hz, max_freq_hz, band, mode, urgency, trip_id, starred,
+    )
+    from_sql = (
+        "FROM transmissions t JOIN transmissions_fts ON transmissions_fts.rowid = t.id"
+        if use_fts
+        else "FROM transmissions t"
+    )
+
+    with get_conn() as conn:
+        total = conn.execute(f"SELECT COUNT(*) AS c {from_sql}{where_sql}", params).fetchone()["c"]
+        rows = conn.execute(
+            f"SELECT t.* {from_sql}{where_sql} ORDER BY t.started_utc DESC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "items": [_row_to_dict(r) for r in rows],
+    }
+
+
+@router.get("/transmissions/timeline")
+def transmission_timeline(
+    q: str | None = None,
+    min_lat: float | None = None,
+    max_lat: float | None = None,
+    min_lon: float | None = None,
+    max_lon: float | None = None,
+    band: str | None = None,
+    mode: str | None = None,
+    urgency: str | None = None,
+    trip_id: str | None = None,
+    buckets: int = Query(default=32, ge=6, le=120),
+) -> dict[str, Any]:
+    where_sql, params, use_fts = _build_filter_sql(
+        q=q, min_lat=min_lat, max_lat=max_lat, min_lon=min_lon, max_lon=max_lon,
+        band=band, mode=mode, urgency=urgency, trip_id=trip_id,
+    )
+    from_sql = (
+        "FROM transmissions t JOIN transmissions_fts ON transmissions_fts.rowid = t.id"
+        if use_fts
+        else "FROM transmissions t"
+    )
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT t.started_utc, t.urgency {from_sql}{where_sql} ORDER BY t.started_utc ASC",
+            params,
+        ).fetchall()
+
+    if not rows:
+        return {"min_utc": None, "max_utc": None, "buckets": []}
+
+    parsed = [(parse_utc(r["started_utc"]), r["urgency"]) for r in rows]
+    min_dt = parsed[0][0]
+    max_dt = parsed[-1][0]
+    span_s = max(60.0, (max_dt - min_dt).total_seconds())
+    step_s = span_s / buckets
+
+    out = []
+    for i in range(buckets):
+        b_start = min_dt + timedelta(seconds=i * step_s)
+        b_end = min_dt + timedelta(seconds=(i + 1) * step_s)
+        out.append({
+            "index": i,
+            "start_utc": format_utc(b_start),
+            "end_utc": format_utc(b_end),
+            "count": 0,
+            "emergency": 0,
+            "watch": 0,
+        })
+
+    for dt, urg in parsed:
+        idx = min(buckets - 1, int((dt - min_dt).total_seconds() / step_s))
+        out[idx]["count"] += 1
+        if urg == "EMERGENCY":
+            out[idx]["emergency"] += 1
+        elif urg == "WATCH":
+            out[idx]["watch"] += 1
+
+    return {
+        "min_utc": format_utc(min_dt),
+        "max_utc": format_utc(max_dt),
+        "buckets": out,
+    }
+
+
+@router.get("/transmissions/{tx_id}")
+def get_transmission(tx_id: int) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM transmissions WHERE id = ?", (tx_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transmission not found")
+        item = _row_to_dict(row)
+
+        # Correlate nearby telemetry within +/- 5 minutes.
+        dt = parse_utc(item["started_utc"])
+        t_min = format_utc(dt - timedelta(minutes=5))
+        t_max = format_utc(dt + timedelta(minutes=5))
+        tel_rows = conn.execute(
+            """
+            SELECT * FROM telemetry_points
+            WHERE observed_utc BETWEEN ? AND ?
+            ORDER BY observed_utc ASC
+            LIMIT 25
+            """,
+            (t_min, t_max),
+        ).fetchall()
+        correlated = []
+        for tr in tel_rows:
+            td = dict(tr)
+            td["metadata"] = json.loads(td.pop("metadata_json", "{}") or "{}")
+            correlated.append(td)
+        item["correlated_telemetry"] = correlated
+
+        thread_rows = conn.execute(
+            "SELECT * FROM transmissions WHERE thread_id = ? ORDER BY started_utc ASC",
+            (item["thread_id"],),
+        ).fetchall()
+        item["thread"] = [_row_to_dict(r) for r in thread_rows]
+    return item
+
+
+@router.patch("/transmissions/{tx_id}")
+def patch_transmission(tx_id: int, body: TransmissionPatch) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM transmissions WHERE id = ?", (tx_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transmission not found")
+
+        starred = int(body.starred) if body.starred is not None else row["starred"]
+        notes = body.notes if body.notes is not None else row["notes"]
+        transcript = body.transcript if body.transcript is not None else row["transcript"]
+        transcript_source = "manual" if body.transcript is not None else row["transcript_source"]
+        analysis = analyze_transmission(transcript, band=row["band"], freq_hz=row["freq_hz"])
+
+        conn.execute(
+            """
+            UPDATE transmissions
+            SET starred = ?, notes = ?, transcript = ?, transcript_source = ?,
+                urgency = ?, entities_json = ?, keywords_json = ?, updated_utc = ?
+            WHERE id = ?
+            """,
+            (
+                starred, notes, transcript, transcript_source,
+                analysis.urgency, json.dumps(analysis.entities), json.dumps(analysis.keywords),
+                format_utc(), tx_id,
+            ),
+        )
+        updated = conn.execute("SELECT * FROM transmissions WHERE id = ?", (tx_id,)).fetchone()
+    return _row_to_dict(updated)
+
+
+@router.get("/transmissions/{tx_id}/audio")
+def stream_audio(tx_id: int, variant: str = Query(default="denoised", pattern="^(raw|denoised)$")) -> FileResponse:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT raw_audio_path, denoised_audio_path FROM transmissions WHERE id = ?",
+            (tx_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transmission not found")
+
+    rel = row["raw_audio_path"] if variant == "raw" else row["denoised_audio_path"]
+    if not rel:
+        # Fallback to whichever variant exists
+        rel = row["denoised_audio_path"] or row["raw_audio_path"]
+    if not rel:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No audio clip stored")
+
+    audio_dir = get_audio_dir().resolve()
+    full_path = (audio_dir / rel).resolve()
+    if full_path.parent != audio_dir or not full_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio file missing on disk")
+
+    mime, _ = mimetypes.guess_type(str(full_path))
+    if full_path.suffix.lower() == ".opus":
+        mime = "audio/ogg"
+    return FileResponse(path=str(full_path), media_type=mime or "application/octet-stream", filename=rel)
+
+
+def _fetch_export_rows(
+    q: str | None,
+    min_lat: float | None,
+    max_lat: float | None,
+    min_lon: float | None,
+    max_lon: float | None,
+    start_utc: str | None,
+    end_utc: str | None,
+    band: str | None,
+    mode: str | None,
+    urgency: str | None,
+    trip_id: str | None,
+) -> list[dict[str, Any]]:
+    where_sql, params, use_fts = _build_filter_sql(
+        q=q, min_lat=min_lat, max_lat=max_lat, min_lon=min_lon, max_lon=max_lon,
+        start_utc=start_utc, end_utc=end_utc, band=band, mode=mode, urgency=urgency, trip_id=trip_id,
+    )
+    from_sql = (
+        "FROM transmissions t JOIN transmissions_fts ON transmissions_fts.rowid = t.id"
+        if use_fts
+        else "FROM transmissions t"
+    )
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT t.* {from_sql}{where_sql} ORDER BY t.started_utc ASC LIMIT 5000",
+            params,
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+@router.get("/export/geojson")
+def export_geojson(
+    q: str | None = None,
+    min_lat: float | None = None,
+    max_lat: float | None = None,
+    min_lon: float | None = None,
+    max_lon: float | None = None,
+    start_utc: str | None = None,
+    end_utc: str | None = None,
+    band: str | None = None,
+    mode: str | None = None,
+    urgency: str | None = None,
+    trip_id: str | None = None,
+) -> Response:
+    items = _fetch_export_rows(q, min_lat, max_lat, min_lon, max_lon, start_utc, end_utc, band, mode, urgency, trip_id)
+    features = []
+    for it in items:
+        if it["lat"] is None or it["lon"] is None:
+            continue
+        features.append({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [it["lon"], it["lat"], it["alt_m"] or 0.0]},
+            "properties": {
+                "id": it["id"],
+                "client_uuid": it["client_uuid"],
+                "started_utc": it["started_utc"],
+                "freq_mhz": round(it["freq_hz"] / 1_000_000.0, 5),
+                "modulation": it["modulation"],
+                "channel_label": it["channel_label"],
+                "band": it["band"],
+                "mode": it["mode"],
+                "rssi_db": it["rssi_db"],
+                "snr_db": it["snr_db"],
+                "urgency": it["urgency"],
+                "transcript": it["transcript"],
+                "keywords": it["keywords"],
+                "entities": it["entities"],
+            },
+        })
+    payload = json.dumps({"type": "FeatureCollection", "features": features}, indent=2)
+    return Response(
+        content=payload,
+        media_type="application/geo+json",
+        headers={"Content-Disposition": 'attachment; filename="airwave_log.geojson"'},
+    )
+
+
+@router.get("/export/gpx")
+def export_gpx(
+    q: str | None = None,
+    min_lat: float | None = None,
+    max_lat: float | None = None,
+    min_lon: float | None = None,
+    max_lon: float | None = None,
+    start_utc: str | None = None,
+    end_utc: str | None = None,
+    band: str | None = None,
+    mode: str | None = None,
+    urgency: str | None = None,
+    trip_id: str | None = None,
+) -> Response:
+    items = _fetch_export_rows(q, min_lat, max_lat, min_lon, max_lon, start_utc, end_utc, band, mode, urgency, trip_id)
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<gpx version="1.1" creator="Airwave Log" xmlns="http://www.topografix.com/GPX/1/1">',
+    ]
+    for it in items:
+        if it["lat"] is None or it["lon"] is None:
+            continue
+        freq_mhz = it["freq_hz"] / 1_000_000.0
+        name = escape(f"{freq_mhz:.3f} MHz {it['channel_label']}")
+        desc = escape(f"[{it['urgency']}] {it['transcript']}")
+        ele = f"<ele>{it['alt_m']:.1f}</ele>" if it["alt_m"] is not None else ""
+        lines.append(
+            f'  <wpt lat="{it["lat"]:.6f}" lon="{it["lon"]:.6f}">{ele}'
+            f"<time>{escape(it['started_utc'])}</time><name>{name}</name><desc>{desc}</desc></wpt>"
+        )
+    lines.append("</gpx>")
+    return Response(
+        content="\n".join(lines),
+        media_type="application/gpx+xml",
+        headers={"Content-Disposition": 'attachment; filename="airwave_log.gpx"'},
+    )
+
+
+@router.get("/export/csv")
+def export_csv(
+    q: str | None = None,
+    min_lat: float | None = None,
+    max_lat: float | None = None,
+    min_lon: float | None = None,
+    max_lon: float | None = None,
+    start_utc: str | None = None,
+    end_utc: str | None = None,
+    band: str | None = None,
+    mode: str | None = None,
+    urgency: str | None = None,
+    trip_id: str | None = None,
+) -> StreamingResponse:
+    items = _fetch_export_rows(q, min_lat, max_lat, min_lon, max_lon, start_utc, end_utc, band, mode, urgency, trip_id)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "id", "started_utc", "freq_hz", "modulation", "channel_label", "band", "mode",
+        "rssi_db", "snr_db", "lat", "lon", "alt_m", "urgency", "keywords", "transcript",
+    ])
+    for it in items:
+        writer.writerow([
+            it["id"], it["started_utc"], it["freq_hz"], it["modulation"], it["channel_label"],
+            it["band"], it["mode"], it["rssi_db"], it["snr_db"], it["lat"], it["lon"],
+            it["alt_m"], it["urgency"], ";".join(it["keywords"]), it["transcript"],
+        ])
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="airwave_log.csv"'},
+    )

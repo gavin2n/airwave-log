@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Airwave Log — Spatiotemporal RF Archive</title>
+  <meta name="description" content="Self-hosted spatiotemporal radio log explorer, audio archive, and sync hub for Airwave Log dual RTL-SDR hardware clients." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect width='24' height='24' rx='5' fill='%230e1216'/%3E%3Ccircle cx='12' cy='12' r='2.4' fill='%23e5a13e'/%3E%3Cpath d='M7.5 16.5a6.4 6.4 0 0 1 0-9M16.5 7.5a6.4 6.4 0 0 1 0 9' stroke='%23e5a13e' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css?v=2" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Command Bar -->
+    <header class="command-bar" role="banner">
+      <div class="brand-group">
+        <svg class="brand-mark" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="2.2" fill="#e5a13e" />
+          <path d="M7.5 16.5a6.4 6.4 0 0 1 0-9M16.5 7.5a6.4 6.4 0 0 1 0 9" stroke="#e5a13e" stroke-width="1.6" stroke-linecap="round"/>
+          <path d="M4.2 19.8a11 11 0 0 1 0-15.6M19.8 4.2a11 11 0 0 1 0 15.6" stroke="#38b2ac" stroke-width="1.4" stroke-linecap="round"/>
+        </svg>
+        <div class="brand-text">
+          <h1>Airwave Log</h1>
+          <span class="brand-sub">UK · EU · N. Africa RF Hub</span>
+        </div>
+      </div>
+
+      <form class="search-form" id="search-form" role="search">
+        <input
+          type="search"
+          id="search-input"
+          placeholder="Search logs, callsigns…"
+          autocomplete="off"
+          aria-label="Full-text search transmissions"
+        />
+      </form>
+
+      <div class="filter-controls">
+        <select id="trip-select" aria-label="Filter by trip">
+          <option value="ALL">All Trips</option>
+        </select>
+        <select id="band-select" aria-label="Filter by band">
+          <option value="ALL">All Bands</option>
+          <option value="AIRBAND">Airband</option>
+          <option value="MARINE">Marine VHF</option>
+          <option value="PMR446">PMR446</option>
+          <option value="CB27">CB 27 MHz</option>
+          <option value="HAM">Amateur</option>
+        </select>
+        <select id="urgency-select" aria-label="Filter by urgency">
+          <option value="ALL">Any Urgency</option>
+          <option value="EMERGENCY">Emergency</option>
+          <option value="WATCH">Watch</option>
+          <option value="NORMAL">Normal</option>
+        </select>
+        <button type="button" id="starred-toggle" class="btn btn-ghost" title="Show starred only">Starred</button>
+      </div>
+
+      <div class="bar-actions">
+        <span class="sync-pill" id="sync-status" title="Server sync status">
+          <span class="sync-dot" aria-hidden="true"></span>
+          <span id="sync-label">Connecting…</span>
+        </span>
+        <button type="button" id="digest-btn" class="btn btn-secondary">Digest</button>
+        <div class="export-wrap">
+          <button type="button" id="export-btn" class="btn btn-secondary" aria-haspopup="menu" aria-expanded="false">Export</button>
+          <div class="export-menu hidden" id="export-menu" role="menu">
+            <a id="export-geojson" href="/api/v1/export/geojson" role="menuitem">GeoJSON (.geojson)</a>
+            <a id="export-gpx" href="/api/v1/export/gpx" role="menuitem">GPX Waypoints (.gpx)</a>
+            <a id="export-csv" href="/api/v1/export/csv" role="menuitem">CSV Table (.csv)</a>
+            <a href="/api/v1/presets/chirp.csv" role="menuitem">CHIRP Presets (.csv)</a>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Split Workspace -->
+    <main class="workspace">
+      <!-- Left: Spatiotemporal Map -->
+      <section class="map-pane" aria-label="Spatiotemporal RF map">
+        <div class="map-toolbar">
+          <div class="region-jumps">
+            <button type="button" class="btn btn-chip" data-region="overview">Overview</button>
+            <button type="button" class="btn btn-chip" data-region="uk">UK Channel</button>
+            <button type="button" class="btn btn-chip" data-region="europe">Europe</button>
+            <button type="button" class="btn btn-chip" data-region="morocco">Morocco</button>
+          </div>
+          <div class="map-options">
+            <label class="toggle-check">
+              <input type="checkbox" id="bbox-filter-toggle" />
+              <span>Filter to map bounds</span>
+            </label>
+            <label class="toggle-check">
+              <input type="checkbox" id="telemetry-toggle" checked />
+              <span>Telemetry</span>
+            </label>
+            <label class="toggle-check">
+              <input type="checkbox" id="tracks-toggle" checked />
+              <span>Tracks</span>
+            </label>
+            <button type="button" id="zoom-in-btn" class="btn btn-icon" title="Zoom in" aria-label="Zoom in">+</button>
+            <button type="button" id="zoom-out-btn" class="btn btn-icon" title="Zoom out" aria-label="Zoom out">−</button>
+          </div>
+        </div>
+
+        <div class="map-canvas-wrap" id="map-wrap">
+          <canvas id="rf-map-canvas"></canvas>
+          <div class="map-tooltip hidden" id="map-tooltip"></div>
+          <div class="map-legend">
+            <span><i class="leg-dot leg-air"></i>Airband</span>
+            <span><i class="leg-dot leg-mar"></i>Marine</span>
+            <span><i class="leg-dot leg-pmr"></i>PMR446</span>
+            <span><i class="leg-dot leg-cb"></i>CB/Ham</span>
+            <span><i class="leg-dot leg-emerg"></i>Emergency</span>
+            <span><i class="leg-tri"></i>ADS-B / AIS / APRS</span>
+          </div>
+          <div class="map-coords" id="map-coords">—</div>
+        </div>
+      </section>
+
+      <!-- Right: Transmission Feed & Inspector -->
+      <aside class="feed-pane" aria-label="Transmissions feed and inspector">
+        <div class="feed-header">
+          <div class="feed-stats">
+            <strong id="result-count">0</strong> transmissions
+            <span class="muted" id="active-filter-hint"></span>
+          </div>
+          <button type="button" id="reset-filters-btn" class="btn btn-link hidden">Reset filters</button>
+        </div>
+
+        <div class="feed-list" id="feed-list" role="list">
+          <div class="empty-state">Loading archived transmissions…</div>
+        </div>
+
+        <!-- Detail / Audio Inspector -->
+        <section class="inspector hidden" id="inspector" aria-label="Transmission detail inspector">
+          <div class="inspector-top">
+            <div>
+              <div class="insp-freq-row">
+                <span class="insp-freq" id="insp-freq">—</span>
+                <span class="badge" id="insp-band">—</span>
+                <span class="badge" id="insp-urgency">—</span>
+              </div>
+              <div class="insp-meta" id="insp-meta">—</div>
+            </div>
+            <div class="insp-actions">
+              <button type="button" id="insp-star-btn" class="btn btn-ghost" title="Star transmission">☆</button>
+              <button type="button" id="insp-close-btn" class="btn btn-icon" aria-label="Close inspector">×</button>
+            </div>
+          </div>
+
+          <p class="insp-transcript" id="insp-transcript"></p>
+          <div class="insp-tags" id="insp-tags"></div>
+
+          <div class="audio-bar" id="audio-bar">
+            <button type="button" id="audio-play-btn" class="btn btn-primary btn-sm">Play</button>
+            <div class="waveform" id="waveform" aria-hidden="true"></div>
+            <span class="audio-time" id="audio-time">0:00</span>
+            <select id="audio-variant" aria-label="Audio variant">
+              <option value="denoised">Denoised</option>
+              <option value="raw">Raw</option>
+            </select>
+            <audio id="audio-el" preload="none"></audio>
+          </div>
+
+          <div class="insp-subgrid">
+            <div>
+              <h3>Correlated Telemetry (±5m)</h3>
+              <ul class="tel-list" id="insp-telemetry"></ul>
+            </div>
+            <div>
+              <h3>Notes</h3>
+              <div class="notes-row">
+                <input type="text" id="insp-notes-input" placeholder="Add field note…" />
+                <button type="button" id="insp-notes-save" class="btn btn-secondary btn-sm">Save</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </aside>
+    </main>
+
+    <!-- Bottom Timeline Scrubber -->
+    <footer class="timeline-bar" aria-label="Activity timeline scrubber">
+      <div class="timeline-meta">
+        <span class="timeline-title">Activity Timeline (UTC)</span>
+        <span class="timeline-range" id="timeline-range-label">Full window</span>
+        <button type="button" id="timeline-clear-btn" class="btn btn-link hidden">Clear window</button>
+      </div>
+      <div class="timeline-track" id="timeline-track">
+        <div class="timeline-bars" id="timeline-bars"></div>
+        <div class="timeline-selection" id="timeline-selection"></div>
+        <input type="range" id="range-start" min="0" max="100" value="0" aria-label="Timeline start" />
+        <input type="range" id="range-end" min="0" max="100" value="100" aria-label="Timeline end" />
+      </div>
+    </footer>
+  </div>
+
+  <!-- Trip Digest Modal -->
+  <div class="modal-backdrop hidden" id="digest-modal" role="dialog" aria-modal="true" aria-labelledby="digest-title">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <h2 id="digest-title">Session Digest</h2>
+        <button type="button" id="digest-close" class="btn btn-icon" aria-label="Close digest">×</button>
+      </div>
+      <div class="modal-body" id="digest-body">
+        <p class="muted">Select a trip to view its summary.</p>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=2"></script>
+</body>
+</html>

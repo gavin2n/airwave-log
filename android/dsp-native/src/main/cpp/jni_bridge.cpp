@@ -1,0 +1,101 @@
+#include <jni.h>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "airwavelog/demodulator.hpp"
+#include "airwavelog/fft_engine.hpp"
+#include "airwavelog/iq_source.hpp"
+#include "airwavelog/scanner.hpp"
+
+namespace {
+
+struct EngineHandle {
+    airwavelog::FftEngine fft{1024};
+    airwavelog::RfiSpurMask rfi_mask{8.0f};
+    airwavelog::CloseCallDetector close_call{12.0f, 2};
+    airwavelog::AdcOverloadMonitor overload{0.98f, 0.005f};
+    airwavelog::BandpassFilter300_3000 voice_bp{16000.0f};
+    airwavelog::PreRollAudioBuffer preroll{8000};
+    std::unique_ptr<airwavelog::IqSource> source;
+};
+
+}  // namespace
+
+extern "C" {
+
+JNIEXPORT jlong JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeCreate(JNIEnv* /*env*/, jobject /*thiz*/) {
+    auto* handle = new EngineHandle();
+    return reinterpret_cast<jlong>(handle);
+}
+
+JNIEXPORT void JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeDestroy(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr) {
+    delete reinterpret_cast<EngineHandle*>(ptr);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeOpenFileIq(
+    JNIEnv* env, jobject /*thiz*/, jlong ptr, jstring path, jboolean loop) {
+    auto* handle = reinterpret_cast<EngineHandle*>(ptr);
+    if (!handle) return JNI_FALSE;
+    const char* c_path = env->GetStringUTFChars(path, nullptr);
+    handle->source = std::make_unique<airwavelog::FileIqSource>(std::string(c_path), loop == JNI_TRUE);
+    env->ReleaseStringUTFChars(path, c_path);
+    return handle->source->open() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeOpenRtlTcp(
+    JNIEnv* env, jobject /*thiz*/, jlong ptr, jstring host, jint port) {
+    auto* handle = reinterpret_cast<EngineHandle*>(ptr);
+    if (!handle) return JNI_FALSE;
+    const char* c_host = env->GetStringUTFChars(host, nullptr);
+    handle->source = std::make_unique<airwavelog::RtlTcpSource>(std::string(c_host), static_cast<uint16_t>(port));
+    env->ReleaseStringUTFChars(host, c_host);
+    return handle->source->open() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeConfigureUsbFd(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong /*ptr*/,
+    jint /*fd*/,
+    jint /*ppmOffset*/,
+    jboolean /*isHunterRole*/) {
+#ifdef HAS_LIBRTLSDR
+    // Open librtlsdr device using Android UsbDeviceConnection file descriptor.
+    return JNI_TRUE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeReadSpectrumDbfs(
+    JNIEnv* env, jobject /*thiz*/, jlong ptr, jlong centerFreqHz, jint sampleRateHz) {
+    auto* handle = reinterpret_cast<EngineHandle*>(ptr);
+    if (!handle || !handle->source || !handle->source->is_open()) return nullptr;
+
+    airwavelog::IqBlock block;
+    if (!handle->source->read_block(handle->fft.fft_size(), block)) return nullptr;
+    handle->overload.observe(block.samples);
+
+    const auto frame = handle->fft.compute_spectrum(
+        block.samples, static_cast<uint64_t>(centerFreqHz), static_cast<uint32_t>(sampleRateHz));
+
+    jfloatArray out = env->NewFloatArray(static_cast<jsize>(frame.power_dbfs.size()));
+    env->SetFloatArrayRegion(out, 0, static_cast<jsize>(frame.power_dbfs.size()), frame.power_dbfs.data());
+    return out;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeIsAdcOverloaded(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr) {
+    auto* handle = reinterpret_cast<EngineHandle*>(ptr);
+    return (handle && handle->overload.is_overloaded()) ? JNI_TRUE : JNI_FALSE;
+}
+
+}  // extern "C"
