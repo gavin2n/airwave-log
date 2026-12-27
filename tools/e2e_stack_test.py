@@ -585,6 +585,68 @@ def run_e2e(
             rc_code, _ = _http_json(f"{base_url}/api/v1/transmissions/{tx_id}/retranscribe", method="POST")
             assert rc_code == 503, f"Expected 503 when AIRWAVE_WHISPER_URL unset, got {rc_code}"
 
+            if server_backend == "dotnet":
+                p_code, presets_res = _http_json(f"{base_url}/api/v1/presets")
+                assert p_code == 200 and presets_res["total"] == 48, f"Presets check failed: {p_code} {presets_res}"
+                ch_code, _, ch_raw = _http_request(f"{base_url}/api/v1/presets/chirp.csv")
+                assert ch_code == 200 and "Marine Ch 16" in ch_raw.decode("utf-8")
+
+                r4_code, r4_res = _http_json(
+                    f"{base_url}/api/v1/ingest/rtl433",
+                    method="POST",
+                    payload={"time": "2026-12-27 10:00:00", "model": "Toyota", "type": "TPMS", "id": "abc123", "pressure_PSI": 35.0},
+                )
+                assert r4_code == 200 and r4_res["accepted"] == 1, f"rtl433 ingest failed: {r4_code} {r4_res}"
+
+                ai_code, ai_res = _http_json(
+                    f"{base_url}/api/v1/ingest/ais",
+                    method="POST",
+                    payload={"sentences": ["!AIVDM,1,1,,B,15M67FC000G?ufbE`FepT@3n00Sa,0*5C"]},
+                )
+                assert ai_code == 200 and ai_res["accepted"] == 1, f"AIS ingest failed: {ai_code} {ai_res}"
+
+                ac_code, ac_res = _http_json(
+                    f"{base_url}/api/v1/ingest/acars",
+                    method="POST",
+                    payload={"freq": 131.725, "tail": "G-EUYA", "flight": "BA308", "label": "SA", "text": "EGLL"},
+                )
+                assert ac_code == 200 and ac_res["accepted"] == 1, f"ACARS ingest failed: {ac_code} {ac_res}"
+
+                # Seed 3 distinct GPS points for follower alert check + delete temp rows afterwards
+                f_batch = {
+                    "device": batch_payload["device"],
+                    "telemetry_points": [
+                        {"client_uuid": "fol-1", "source": "TPMS", "target_id": "FOL-99", "callsign_or_name": "TailCar", "observed_utc": "2026-12-27T09:00:00Z", "lat": 31.10, "lon": -4.00},
+                        {"client_uuid": "fol-2", "source": "TPMS", "target_id": "FOL-99", "callsign_or_name": "TailCar", "observed_utc": "2026-12-27T09:20:00Z", "lat": 31.12, "lon": -4.02},
+                        {"client_uuid": "fol-3", "source": "TPMS", "target_id": "FOL-99", "callsign_or_name": "TailCar", "observed_utc": "2026-12-27T09:40:00Z", "lat": 31.14, "lon": -4.04},
+                    ],
+                }
+                _http_json(f"{base_url}/api/v1/sync/batch", method="POST", payload=f_batch)
+                fc, fol_res = _http_json(f"{base_url}/api/v1/analytics/followers?hours=2&min_locations=3")
+                assert fc == 200 and any(a["target_id"] == "FOL-99" for a in fol_res["alerts"]), f"Follower alert missing: {fol_res}"
+
+                dc, diff_res = _http_json(
+                    f"{base_url}/api/v1/analytics/camp-diff",
+                    method="POST",
+                    payload={"baseline_ids": ["A", "B"], "current_ids": ["B", "C"]},
+                )
+                assert dc == 200 and diff_res["new_targets"] == ["C"] and diff_res["gone_targets"] == ["A"]
+
+                # Rdio Scanner compatible /api/call-upload
+                rc_body, rc_ct = _encode_multipart_file("audio", "rdio.wav", wav_bytes, "audio/wav")
+                ru_code, _, ru_raw = _http_request(
+                    f"{base_url}/api/call-upload",
+                    method="POST",
+                    data=rc_body,
+                    headers={"Content-Type": rc_ct},
+                )
+                assert ru_code == 200 and json.loads(ru_raw)["status"] == "ok", f"call-upload failed: {ru_code} {ru_raw!r}"
+                # Remove Rdio upload tx so Playwright UI still expects exactly 1 feed card
+                _, tlist = _http_json(f"{base_url}/api/v1/transmissions")
+                for item in tlist["items"]:
+                    if item["id"] != tx_id:
+                        _http_json(f"{base_url}/api/v1/transmissions/{item['id']}", method="DELETE")
+
             if verbose:
                 print("[3/4] Server sync, SSE, idempotency, FTS5/bbox, correlation, WAV stream, exports & digest verified")
 

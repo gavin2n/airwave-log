@@ -47,18 +47,22 @@ class AirwaveMediaLibraryService : MediaLibraryService() {
         val scannerPlayer = object : ForwardingPlayer(base) {
             override fun seekToNext() {
                 onSkipLockout?.invoke()
+                RadioSessionBus.sendCommand(RadioBusCommand.SkipLockout)
             }
 
             override fun seekToNextMediaItem() {
                 onSkipLockout?.invoke()
+                RadioSessionBus.sendCommand(RadioBusCommand.SkipLockout)
             }
 
             override fun seekToPrevious() {
                 onReplayLast?.invoke()
+                RadioSessionBus.sendCommand(RadioBusCommand.ReplayLast)
             }
 
             override fun seekToPreviousMediaItem() {
                 onReplayLast?.invoke()
+                RadioSessionBus.sendCommand(RadioBusCommand.ReplayLast)
             }
         }
 
@@ -107,6 +111,21 @@ class AirwaveMediaLibraryService : MediaLibraryService() {
                     return Futures.immediateFuture(
                         LibraryResult.ofItemList(ImmutableList.copyOf(items), params)
                     )
+                }
+
+                override fun onSetMediaItems(
+                    mediaSession: MediaSession,
+                    controller: MediaSession.ControllerInfo,
+                    mediaItems: MutableList<MediaItem>,
+                    startIndex: Int,
+                    startPositionMs: Long
+                ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+                    val firstId = mediaItems.firstOrNull()?.mediaId.orEmpty()
+                    if (firstId.startsWith("profile:")) {
+                        val profile = firstId.removePrefix("profile:").uppercase(Locale.US)
+                        RadioSessionBus.sendCommand(RadioBusCommand.SetProfile(profile))
+                    }
+                    return super.onSetMediaItems(mediaSession, controller, mediaItems, startIndex, startPositionMs)
                 }
             }
         ).build()

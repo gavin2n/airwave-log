@@ -1,5 +1,6 @@
 package com.airwavelog.app
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,21 +10,56 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.os.BatteryManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.lifecycleScope
+import com.airwavelog.ai.AudioEncoder
+import com.airwavelog.ai.AudioGatePipeline
+import com.airwavelog.ai.LocalEntityTagger
+import com.airwavelog.ai.Pcm16WavEncoder
+import com.airwavelog.ai.WhisperTranscriber
+import com.airwavelog.car.RadioBusCommand
+import com.airwavelog.car.RadioSessionBus
+import com.airwavelog.data.AirwaveDatabaseProvider
+import com.airwavelog.data.TrackPointEntity
+import com.airwavelog.data.TransmissionEntity
 import com.airwavelog.dsp.DualDongleManager
+import com.airwavelog.dsp.NativeDspEngine
+import com.airwavelog.sync.SyncScheduler
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.File
+import java.time.Instant
+import java.util.UUID
 
 /**
- * Foreground service keeping both RTL2832U receivers, GPS tagging, thermal guard,
- * and opportunistic self-hosted sync alive with screen off or behind navigation apps.
+ * Foreground service keeping both RTL2832U receivers, live GPS track recording,
+ * AudioGatePipeline utterance capture -> Room -> WorkManager sync, thermal guard,
+ * and Android Auto RadioSessionBus commands alive behind navigation apps.
  */
 class RadioForegroundService : LifecycleService() {
     private lateinit var dongleManager: DualDongleManager
+    private var locationManager: LocationManager? = null
+    private var captureJob: Job? = null
+    private val audioGate = AudioGatePipeline()
+    private val audioEncoder: AudioEncoder = Pcm16WavEncoder
+    private val transcriber = WhisperTranscriber()
+
     @Volatile var batteryTempC: Float = 25f
+        private set
+    @Volatile var activeProfile: String = "HOME"
+        private set
+    @Volatile var lastLocation: Location? = null
         private set
 
     private val thermalReceiver = object : BroadcastReceiver() {
@@ -33,20 +69,32 @@ class RadioForegroundService : LifecycleService() {
         }
     }
 
+    private val gpsListener = LocationListener { loc ->
+        lastLocation = loc
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                AirwaveDatabaseProvider.get(this@RadioForegroundService).trackDao().insert(
+                    TrackPointEntity(
+                        tripId = "trip-live-${activeProfile.lowercase()}",
+                        observedUtc = Instant.now().toString(),
+                        lat = loc.latitude,
+                        lon = loc.longitude,
+                        altM = if (loc.hasAltitude()) loc.altitude else null,
+                        headingDeg = if (loc.hasBearing()) loc.bearing.toDouble() else null,
+                        speedMps = if (loc.hasSpeed()) loc.speed.toDouble() else null
+                    )
+                )
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         dongleManager = DualDongleManager(this)
         registerReceiver(thermalReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         ensureChannel()
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val hasLoc = ContextCompat.checkSelfPermission(
-                this,
-                android.Manifest.permission.ACCESS_FINE_LOCATION
-            ) == PackageManager.PERMISSION_GRANTED ||
-                ContextCompat.checkSelfPermission(
-                    this,
-                    android.Manifest.permission.ACCESS_COARSE_LOCATION
-                ) == PackageManager.PERMISSION_GRANTED
+            val hasLoc = hasLocationPermission()
             if (hasLoc) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             } else {
@@ -61,15 +109,156 @@ class RadioForegroundService : LifecycleService() {
             buildNotification("Standby — waiting for RTL2832U or rtl_tcp"),
             fgsType
         )
+        startLocationUpdatesIfPermitted()
+        observeAutoCommands()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         val count = dongleManager.discoverRtlSdrDevices().size
         val status = if (count > 0) "Active — $count RTL2832U detected" else "No USB SDR attached (rtl_tcp ready)"
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIFICATION_ID, buildNotification(status))
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(status))
+
+        if (intent?.action == ACTION_START_CAPTURE) {
+            val host = intent.getStringExtra(EXTRA_RTL_HOST) ?: "10.0.2.2"
+            val port = intent.getIntExtra(EXTRA_RTL_PORT, 1234)
+            val freqHz = intent.getLongExtra(EXTRA_FREQ_HZ, 156_800_000L)
+            startRtlTcpCapture(host, port, freqHz)
+        } else if (intent?.action == ACTION_STOP_CAPTURE) {
+            captureJob?.cancel()
+            captureJob = null
+        }
         return START_STICKY
+    }
+
+    private fun observeAutoCommands() {
+        lifecycleScope.launch {
+            RadioSessionBus.commands.collect { cmd ->
+                when (cmd) {
+                    is RadioBusCommand.SetProfile -> {
+                        activeProfile = cmd.profile
+                        RadioSessionBus.publishNowPlaying(
+                            freqMhz = RadioSessionBus.nowPlaying.value.freqMhz,
+                            label = "Profile: $activeProfile",
+                            transcript = "Switched to $activeProfile monitoring profile",
+                            profile = activeProfile
+                        )
+                    }
+                    RadioBusCommand.SkipLockout -> {
+                        updateStatusNotification("Skipped/locked out active channel")
+                    }
+                    RadioBusCommand.ReplayLast -> {
+                        updateStatusNotification("Replaying last captured clip")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startRtlTcpCapture(host: String, port: Int, freqHz: Long) {
+        captureJob?.cancel()
+        captureJob = lifecycleScope.launch(Dispatchers.IO) {
+            val engine = NativeDspEngine()
+            engine.use { dsp ->
+                if (!dsp.openRtlTcp(host, port)) return@use
+                dsp.setSampleRate(2_048_000)
+                dsp.setCenterFreq(freqHz)
+                updateStatusNotification("Recording %.3f MHz via %s:%d".format(freqHz / 1_000_000.0, host, port))
+                val modType = if (freqHz in 118_000_000..137_000_000) 0 else 1
+                val bwHz = if (modType == 0) 25_000 else 12_500
+                val band = when {
+                    freqHz in 118_000_000..137_000_000 -> "AIRBAND"
+                    freqHz in 156_000_000..162_050_000 -> "MARINE"
+                    freqHz in 446_000_000..446_200_000 -> "PMR446"
+                    else -> "OTHER"
+                }
+
+                while (isActive) {
+                    val pcm = dsp.demodulateAudio(freqHz, freqHz, 2_048_000, modType, bwHz)
+                    if (pcm != null && pcm.isNotEmpty()) {
+                        val utterance = audioGate.processChunk(pcm)
+                        if (utterance != null) {
+                            persistCapturedUtterance(freqHz, modType, bwHz, band, utterance.pcm16k, utterance.durationMs)
+                        }
+                    }
+                    delay(20L)
+                }
+                dsp.closeSource()
+            }
+        }
+    }
+
+    private suspend fun persistCapturedUtterance(
+        freqHz: Long,
+        modType: Int,
+        bwHz: Int,
+        band: String,
+        pcm16k: FloatArray,
+        durationMs: Long
+    ) {
+        val nowIso = Instant.now().toString()
+        val cuuid = "live-${UUID.randomUUID().toString().take(12)}"
+        val audioFile = File(filesDir, "audio/${cuuid}_denoised.${audioEncoder.fileExtension}")
+        audioEncoder.encode(audioFile, pcm16k, 16_000)
+        val stt = transcriber.transcribe(pcm16k, band = band, batteryTempC = batteryTempC)
+        val (urgency, _) = LocalEntityTagger.classify(stt.text)
+        val loc = lastLocation
+
+        AirwaveDatabaseProvider.get(this).transmissionDao().upsert(
+            TransmissionEntity(
+                clientUuid = cuuid,
+                tripId = "trip-live-${activeProfile.lowercase()}",
+                threadId = "thr-$band-${freqHz / 1000}",
+                startedUtc = nowIso,
+                endedUtc = nowIso,
+                durationMs = durationMs,
+                freqHz = freqHz,
+                modulation = if (modType == 0) "AM" else "NFM",
+                bandwidthHz = bwHz,
+                channelLabel = "%.3f MHz Live".format(freqHz / 1_000_000.0),
+                band = band,
+                mode = activeProfile,
+                tunerId = "SDR_VOICE",
+                rssiDb = null,
+                snrDb = null,
+                lat = loc?.latitude,
+                lon = loc?.longitude,
+                altM = if (loc?.hasAltitude() == true) loc.altitude else null,
+                headingDeg = if (loc?.hasBearing() == true) loc.bearing.toDouble() else null,
+                speedMps = if (loc?.hasSpeed() == true) loc.speed.toDouble() else null,
+                gpsAccuracyM = if (loc?.hasAccuracy() == true) loc.accuracy.toDouble() else null,
+                transcript = stt.text,
+                urgency = urgency.name,
+                denoisedAudioPath = audioFile.absolutePath
+            )
+        )
+        RadioSessionBus.publishNowPlaying(
+            freqMhz = freqHz / 1_000_000.0,
+            label = band,
+            transcript = stt.text.ifBlank { "Captured ${durationMs}ms voice clip" },
+            profile = activeProfile
+        )
+        SyncScheduler.enqueueImmediateSync(this)
+    }
+
+    private fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    @SuppressLint("MissingPermission")
+    private fun startLocationUpdatesIfPermitted() {
+        if (!hasLocationPermission()) return
+        runCatching {
+            val lm = getSystemService(LocationManager::class.java) ?: return
+            locationManager = lm
+            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 15_000L, 50f, gpsListener)
+            }
+        }
+    }
+
+    private fun updateStatusNotification(text: String) {
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(text))
     }
 
     private fun ensureChannel() {
@@ -90,6 +279,8 @@ class RadioForegroundService : LifecycleService() {
             .build()
 
     override fun onDestroy() {
+        captureJob?.cancel()
+        runCatching { locationManager?.removeUpdates(gpsListener) }
         runCatching { unregisterReceiver(thermalReceiver) }
         dongleManager.closeAll()
         super.onDestroy()
@@ -98,5 +289,10 @@ class RadioForegroundService : LifecycleService() {
     companion object {
         const val CHANNEL_ID = "airwave_receiver"
         const val NOTIFICATION_ID = 1001
+        const val ACTION_START_CAPTURE = "com.airwavelog.action.START_CAPTURE"
+        const val ACTION_STOP_CAPTURE = "com.airwavelog.action.STOP_CAPTURE"
+        const val EXTRA_RTL_HOST = "rtl_host"
+        const val EXTRA_RTL_PORT = "rtl_port"
+        const val EXTRA_FREQ_HZ = "freq_hz"
     }
 }

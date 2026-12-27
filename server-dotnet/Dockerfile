@@ -10,9 +10,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends libsqlite3-0 &&
 WORKDIR /app
 COPY --from=build /out/airwave-server-dotnet ./airwave-server-dotnet
 COPY server/web ./server/web
+COPY shared/presets ./shared/presets
 ENV ASPNETCORE_URLS=http://0.0.0.0:8765 \
     AIRWAVE_DATA_DIR=/data \
-    AIRWAVE_WEB_DIR=/app/server/web
+    AIRWAVE_WEB_DIR=/app/server/web \
+    AIRWAVE_PRESETS_PATH=/app/shared/presets/uk_eu_nafrica.json
 VOLUME ["/data"]
 EXPOSE 8765
 ENTRYPOINT ["./airwave-server-dotnet"]

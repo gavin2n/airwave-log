@@ -842,5 +842,54 @@ internal sealed class ArchiveStore : IDisposable
             return new RssiTrendResponse { FreqHz = freqHz, ChannelLabel = label, Points = pts };
         });
 
+    public FollowerAlertsResponse GetFollowerAlerts(double windowHours = 2.0, int minLocations = 3) =>
+        _db.WithLock(db =>
+        {
+            var observations = new List<(string Source, string TargetId, string Label, DateTimeOffset Dt, string Iso, int LatBucket, int LonBucket)>();
+            using (var st = db.Prepare("SELECT source, target_id, callsign_or_name, observed_utc, lat, lon FROM telemetry_points WHERE lat IS NOT NULL AND lon IS NOT NULL ORDER BY observed_utc ASC"))
+            {
+                while (st.StepRow())
+                {
+                    var lat = st.GetDoubleNullable(4);
+                    var lon = st.GetDoubleNullable(5);
+                    if (!lat.HasValue || !lon.HasValue) continue;
+                    var iso = st.GetText(3);
+                    // ~0.005 deg ~= 500 m spatial cell for distinct location clustering
+                    var lb = (int)Math.Round(lat.Value / 0.005);
+                    var nb = (int)Math.Round(lon.Value / 0.005);
+                    observations.Add((st.GetText(0), st.GetText(1), st.GetText(2), Analyzer.ParseUtc(iso), iso, lb, nb));
+                }
+            }
+
+            var alerts = new List<FollowerAlertDto>();
+            foreach (var grp in observations.GroupBy(o => (o.Source, o.TargetId)))
+            {
+                var list = grp.ToList();
+                var maxDt = list[^1].Dt;
+                var cutoff = maxDt.AddHours(-windowHours);
+                var recent = list.Where(x => x.Dt >= cutoff).ToList();
+                var distinctCells = recent.Select(x => (x.LatBucket, x.LonBucket)).Distinct().Count();
+                if (distinctCells >= minLocations)
+                {
+                    alerts.Add(new FollowerAlertDto
+                    {
+                        Source = grp.Key.Source,
+                        TargetId = grp.Key.TargetId,
+                        CallsignOrName = recent[^1].Label,
+                        DistinctLocations = distinctCells,
+                        Observations = recent.Count,
+                        FirstSeenUtc = recent[0].Iso,
+                        LastSeenUtc = recent[^1].Iso
+                    });
+                }
+            }
+            return new FollowerAlertsResponse
+            {
+                WindowHours = windowHours,
+                MinLocations = minLocations,
+                Alerts = alerts.OrderByDescending(a => a.DistinctLocations).ToList()
+            };
+        });
+
     public void Dispose() => _db.Dispose();
 }

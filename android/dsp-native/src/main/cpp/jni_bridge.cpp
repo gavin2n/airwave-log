@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "airwavelog/demodulator.hpp"
+#include "airwavelog/dsp_backend.hpp"
 #include "airwavelog/fft_engine.hpp"
 #include "airwavelog/geofence.hpp"
 #include "airwavelog/iq_source.hpp"
@@ -19,6 +20,7 @@ struct EngineHandle {
     airwavelog::AdcOverloadMonitor overload{0.98f, 0.005f};
     airwavelog::BandpassFilter300_3000 voice_bp{16000.0f};
     airwavelog::PreRollAudioBuffer preroll{8000};
+    std::unique_ptr<airwavelog::IAdsbDecoderBackend> adsb = airwavelog::make_adsb_backend("auto");
     std::unique_ptr<airwavelog::IqSource> source;
 };
 
@@ -206,14 +208,13 @@ JNIEXPORT jstring JNICALL
 Java_com_airwavelog_dsp_NativeDspEngine_nativeDetectAdsbCallsign(
     JNIEnv* env, jobject /*thiz*/, jlong ptr) {
     auto* handle = reinterpret_cast<EngineHandle*>(ptr);
-    if (!handle || !handle->source || !handle->source->is_open()) return nullptr;
+    if (!handle || !handle->source || !handle->source->is_open() || !handle->adsb) return nullptr;
     airwavelog::IqBlock block;
     if (!handle->source->read_block(16384, block)) return nullptr;
-    const auto frames = airwavelog::AdsbDecoder::detect_preambles_iq(block.samples);
-    for (const auto& fr : frames) {
-        const auto msg = airwavelog::AdsbDecoder::decode_df17(fr);
-        if (msg.has_value() && !msg->callsign.empty()) {
-            const std::string out = airwavelog::AdsbDecoder::format_icao(msg->icao) + " " + msg->callsign;
+    const auto msgs = handle->adsb->decode_iq_stream(block.samples);
+    for (const auto& msg : msgs) {
+        if (!msg.callsign.empty()) {
+            const std::string out = airwavelog::AdsbDecoder::format_icao(msg.icao) + " " + msg.callsign;
             return env->NewStringUTF(out.c_str());
         }
     }

@@ -49,6 +49,16 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
+      - name: Cross-compile Rust RF decoders for Android (arm64-v8a + x86_64)
+        run: |
+          rustup target add aarch64-linux-android x86_64-linux-android
+          NDK_BIN="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android29-clang" \
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$NDK_BIN/llvm-ar" \
+            cargo build --release --manifest-path rf-decoders-rs/Cargo.toml --target aarch64-linux-android
+          CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$NDK_BIN/x86_64-linux-android29-clang" \
+          CARGO_TARGET_X86_64_LINUX_ANDROID_AR="$NDK_BIN/llvm-ar" \
+            cargo build --release --manifest-path rf-decoders-rs/Cargo.toml --target x86_64-linux-android
       - name: Assemble debug APK
         working-directory: android
         run: |
@@ -104,6 +114,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
+      - name: Cross-compile Rust RF decoder for Android Emulator (x86_64)
+        run: |
+          rustup target add x86_64-linux-android
+          NDK_BIN="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$NDK_BIN/x86_64-linux-android29-clang" \
+          CARGO_TARGET_X86_64_LINUX_ANDROID_AR="$NDK_BIN/llvm-ar" \
+            cargo build --release --manifest-path rf-decoders-rs/Cargo.toml --target x86_64-linux-android
       - name: Enable KVM permissions
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

@@ -2,7 +2,7 @@ services:
   airwave-server:
     build:
       context: .
-      dockerfile: server/Dockerfile
+      dockerfile: server-dotnet/Dockerfile
     container_name: airwave-log
     restart: unless-stopped
     ports:

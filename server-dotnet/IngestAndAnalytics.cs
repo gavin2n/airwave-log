@@ -1,0 +1,294 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace AirwaveLog.Server;
+
+// ---- Additional AOT-Safe DTOs for Ingest, Analytics, Presets & Call-Upload ----
+
+public sealed class PresetDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("freq_hz")] public long FreqHz { get; set; }
+    [JsonPropertyName("modulation")] public string Modulation { get; set; } = "NFM";
+    [JsonPropertyName("bandwidth_hz")] public long BandwidthHz { get; set; }
+    [JsonPropertyName("ctcss_hz")] public double? CtcssHz { get; set; }
+    [JsonPropertyName("label")] public string Label { get; set; } = "";
+    [JsonPropertyName("band")] public string Band { get; set; } = "";
+    [JsonPropertyName("regions")] public List<string> Regions { get; set; } = [];
+    [JsonPropertyName("modes")] public List<string> Modes { get; set; } = [];
+    [JsonPropertyName("priority")] public bool Priority { get; set; }
+    [JsonPropertyName("whisper_prompt_hint")] public string WhisperPromptHint { get; set; } = "";
+}
+
+public sealed class PresetsListResponse
+{
+    [JsonPropertyName("total")] public int Total { get; set; }
+    [JsonPropertyName("items")] public List<PresetDto> Items { get; set; } = [];
+}
+
+public sealed class AisIngestRequest
+{
+    [JsonPropertyName("sentences")] public List<string> Sentences { get; set; } = [];
+    [JsonPropertyName("trip_id")] public string? TripId { get; set; }
+    [JsonPropertyName("device_id")] public string? DeviceId { get; set; }
+    [JsonPropertyName("observed_utc")] public string? ObservedUtc { get; set; }
+}
+
+public sealed class IngestResultResponse
+{
+    [JsonPropertyName("accepted")] public int Accepted { get; set; }
+    [JsonPropertyName("duplicates")] public int Duplicates { get; set; }
+    [JsonPropertyName("source")] public string Source { get; set; } = "";
+}
+
+public sealed class FollowerAlertDto
+{
+    [JsonPropertyName("source")] public string Source { get; set; } = "";
+    [JsonPropertyName("target_id")] public string TargetId { get; set; } = "";
+    [JsonPropertyName("callsign_or_name")] public string CallsignOrName { get; set; } = "";
+    [JsonPropertyName("distinct_locations")] public int DistinctLocations { get; set; }
+    [JsonPropertyName("observations")] public int Observations { get; set; }
+    [JsonPropertyName("first_seen_utc")] public string FirstSeenUtc { get; set; } = "";
+    [JsonPropertyName("last_seen_utc")] public string LastSeenUtc { get; set; } = "";
+}
+
+public sealed class FollowerAlertsResponse
+{
+    [JsonPropertyName("window_hours")] public double WindowHours { get; set; }
+    [JsonPropertyName("min_locations")] public int MinLocations { get; set; }
+    [JsonPropertyName("alerts")] public List<FollowerAlertDto> Alerts { get; set; } = [];
+}
+
+public sealed class CampDiffRequest
+{
+    [JsonPropertyName("baseline_ids")] public List<string> BaselineIds { get; set; } = [];
+    [JsonPropertyName("current_ids")] public List<string> CurrentIds { get; set; } = [];
+}
+
+public sealed class CampDiffResponse
+{
+    [JsonPropertyName("new_targets")] public List<string> NewTargets { get; set; } = [];
+    [JsonPropertyName("gone_targets")] public List<string> GoneTargets { get; set; } = [];
+    [JsonPropertyName("recurring_targets")] public List<string> RecurringTargets { get; set; } = [];
+}
+
+public sealed class RdioCallUploadResponse
+{
+    [JsonPropertyName("status")] public string Status { get; set; } = "ok";
+    [JsonPropertyName("client_uuid")] public string ClientUuid { get; set; } = "";
+    [JsonPropertyName("audio_bytes")] public long AudioBytes { get; set; }
+}
+
+[JsonSerializable(typeof(List<PresetDto>))]
+[JsonSerializable(typeof(PresetsListResponse))]
+[JsonSerializable(typeof(AisIngestRequest))]
+[JsonSerializable(typeof(IngestResultResponse))]
+[JsonSerializable(typeof(FollowerAlertsResponse))]
+[JsonSerializable(typeof(CampDiffRequest))]
+[JsonSerializable(typeof(CampDiffResponse))]
+[JsonSerializable(typeof(RdioCallUploadResponse))]
+[JsonSerializable(typeof(JsonElement))]
+public partial class ExtraJsonContext : JsonSerializerContext;
+
+// ---- Sidecar Ingest Decoders (rtl_433, AIS !AIVDM, ACARS/VDL2 JSON) ----
+
+internal static class SidecarParsers
+{
+    private static string IsoNow() => Analyzer.FormatUtc();
+
+    public static TelemetryPayload? ParseRtl433(JsonElement el, string? tripId = null)
+    {
+        if (el.ValueKind != JsonValueKind.Object) return null;
+        if (!el.TryGetProperty("model", out var modelEl) || modelEl.ValueKind != JsonValueKind.String) return null;
+        var model = modelEl.GetString()?.Trim() ?? "";
+        if (string.IsNullOrEmpty(model)) return null;
+
+        var id = el.TryGetProperty("id", out var idEl) ? idEl.ToString() : "unknown";
+        var typ = el.TryGetProperty("type", out var typEl) ? (typEl.GetString() ?? "").ToUpperInvariant() : "";
+        var category = (typ == "TPMS" || model.Contains("TPMS", StringComparison.OrdinalIgnoreCase) || el.TryGetProperty("pressure_kPa", out _) || el.TryGetProperty("pressure_PSI", out _))
+            ? "TPMS"
+            : (model.Contains("meter", StringComparison.OrdinalIgnoreCase) || el.TryGetProperty("consumption", out _)) ? "METER"
+            : (el.TryGetProperty("temperature_C", out _) || el.TryGetProperty("temperature_F", out _) || el.TryGetProperty("humidity", out _)) ? "WEATHER"
+            : "ISM";
+
+        var observed = IsoNow();
+        if (el.TryGetProperty("time", out var timeEl) && timeEl.ValueKind == JsonValueKind.String)
+        {
+            var raw = (timeEl.GetString() ?? "").Trim().Replace(' ', 'T');
+            if (raw.Length >= 10)
+                observed = raw.EndsWith('Z') || raw.Contains('+') ? raw : raw + "Z";
+        }
+
+        var uuid = $"rtl433-{category.ToLowerInvariant()}-{model}-{id}-{observed}".Replace(' ', '_').Replace(':', '-');
+        return new TelemetryPayload
+        {
+            ClientUuid = uuid.Length > 120 ? uuid[..120] : uuid,
+            TripId = tripId,
+            Source = category,
+            TargetId = $"{model}:{id}",
+            CallsignOrName = $"{model} #{id}",
+            ObservedUtc = observed,
+            Metadata = el.Clone()
+        };
+    }
+
+    public static TelemetryPayload? ParseAcarsOrVdl2(JsonElement el, string? tripId = null)
+    {
+        if (el.ValueKind != JsonValueKind.Object) return null;
+        string tail = "", flight = "", icao = "", label = "", text = "", proto = "ACARS";
+        if (el.TryGetProperty("vdl2", out var vdl2) && vdl2.ValueKind == JsonValueKind.Object)
+        {
+            proto = "VDL2";
+            if (vdl2.TryGetProperty("avlc", out var avlc) && avlc.ValueKind == JsonValueKind.Object)
+            {
+                if (avlc.TryGetProperty("src", out var src) && src.TryGetProperty("addr", out var addr))
+                    icao = (addr.GetString() ?? "").ToUpperInvariant();
+                if (avlc.TryGetProperty("acars", out var ac) && ac.ValueKind == JsonValueKind.Object)
+                {
+                    tail = (ac.TryGetProperty("reg", out var r) ? r.GetString() ?? "" : "").Trim().TrimStart('.');
+                    flight = (ac.TryGetProperty("flight", out var f) ? f.GetString() ?? "" : "").Trim();
+                    label = (ac.TryGetProperty("label", out var l) ? l.GetString() ?? "" : "").Trim();
+                    text = (ac.TryGetProperty("msg_text", out var t) ? t.GetString() ?? "" : "").Trim();
+                }
+            }
+        }
+        else
+        {
+            tail = (el.TryGetProperty("tail", out var r) ? r.GetString() ?? "" : "").Trim().TrimStart('.');
+            flight = (el.TryGetProperty("flight", out var f) ? f.GetString() ?? "" : "").Trim();
+            icao = (el.TryGetProperty("icao", out var i) ? i.GetString() ?? "" : "").ToUpperInvariant();
+            label = (el.TryGetProperty("label", out var l) ? l.GetString() ?? "" : "").Trim();
+            text = (el.TryGetProperty("text", out var t) ? t.GetString() ?? "" : "").Trim();
+        }
+        if (string.IsNullOrEmpty(tail) && string.IsNullOrEmpty(flight) && string.IsNullOrEmpty(icao) && string.IsNullOrEmpty(text))
+            return null;
+
+        var observed = IsoNow();
+        var target = !string.IsNullOrEmpty(icao) ? icao : (!string.IsNullOrEmpty(tail) ? tail : flight);
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(Encoding.UTF8.GetBytes($"{target}:{label}:{text}"))).ToLowerInvariant()[..10];
+        return new TelemetryPayload
+        {
+            ClientUuid = $"{proto.ToLowerInvariant()}-{target}-{hash}".Replace(' ', '_'),
+            TripId = tripId,
+            Source = proto,
+            TargetId = target,
+            CallsignOrName = !string.IsNullOrEmpty(flight) ? flight : target,
+            ObservedUtc = observed,
+            Metadata = el.Clone()
+        };
+    }
+
+    public static TelemetryPayload? ParseAisNmea(string sentence, string? tripId = null, string? observedUtc = null)
+    {
+        if (string.IsNullOrWhiteSpace(sentence)) return null;
+        var clean = sentence.Trim().Split('*')[0];
+        var parts = clean.Split(',');
+        if (parts.Length < 7 || (!parts[0].EndsWith("AIVDM", StringComparison.Ordinal) && !parts[0].EndsWith("AIVDO", StringComparison.Ordinal)))
+            return null;
+        var payload = parts[5];
+        var fill = int.TryParse(parts[6], out var fb) ? fb : 0;
+        var bits = new List<int>(payload.Length * 6);
+        foreach (var ch in payload)
+        {
+            var v = ch - 48;
+            if (v > 40) v -= 8;
+            v &= 0x3F;
+            for (var s = 5; s >= 0; s--) bits.Add((v >> s) & 1);
+        }
+        if (fill > 0 && fill < bits.Count) bits.RemoveRange(bits.Count - fill, fill);
+        if (bits.Count < 168) return null;
+
+        int U(int start, int len)
+        {
+            var val = 0;
+            for (var i = 0; i < len; i++) val = (val << 1) | bits[start + i];
+            return val;
+        }
+        int S(int start, int len)
+        {
+            var val = U(start, len);
+            var sign = 1 << (len - 1);
+            return (val & sign) != 0 ? val - (1 << len) : val;
+        }
+
+        var msgType = U(0, 6);
+        var mmsi = U(8, 30).ToString("D9", CultureInfo.InvariantCulture);
+        double? lat = null, lon = null, sog = null, cog = null, hdg = null;
+        if (msgType is 1 or 2 or 3)
+        {
+            var s = U(50, 10) / 10.0;
+            var lr = S(61, 28);
+            var ar = S(89, 27);
+            var c = U(116, 12) / 10.0;
+            var h = U(128, 9);
+            lat = ar == 0x3412140 ? null : Math.Round(ar / 600000.0, 6);
+            lon = lr == 0x6791AC0 ? null : Math.Round(lr / 600000.0, 6);
+            sog = s >= 102.3 ? null : s * 0.514444;
+            cog = c >= 360.0 ? null : c;
+            hdg = h == 511 ? null : h;
+        }
+        else if (msgType == 18)
+        {
+            var s = U(46, 10) / 10.0;
+            var lr = S(57, 28);
+            var ar = S(85, 27);
+            var c = U(112, 12) / 10.0;
+            var h = U(124, 9);
+            lat = ar == 0x3412140 ? null : Math.Round(ar / 600000.0, 6);
+            lon = lr == 0x6791AC0 ? null : Math.Round(lr / 600000.0, 6);
+            sog = s >= 102.3 ? null : s * 0.514444;
+            cog = c >= 360.0 ? null : c;
+            hdg = h == 511 ? null : h;
+        }
+        else return null;
+
+        var obs = string.IsNullOrWhiteSpace(observedUtc) ? IsoNow() : observedUtc!;
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(Encoding.UTF8.GetBytes($"{mmsi}:{obs}:{lat}:{lon}"))).ToLowerInvariant()[..8];
+        return new TelemetryPayload
+        {
+            ClientUuid = $"ais-{mmsi}-{hash}",
+            TripId = tripId,
+            Source = "AIS",
+            TargetId = mmsi,
+            CallsignOrName = mmsi,
+            ObservedUtc = obs,
+            Lat = lat,
+            Lon = lon,
+            AltM = 0.0,
+            HeadingDeg = hdg ?? cog,
+            SpeedMps = sog
+        };
+    }
+
+    public static string BuildChirpCsv(List<PresetDto> presets)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("Location,Name,Frequency,Duplex,Offset,Tone,rToneFreq,cToneFreq,DtcsCode,DtcsPolarity,Mode,TStep,Skip,Comment");
+        var loc = 1;
+        foreach (var p in presets)
+        {
+            if (p.Modulation == "TELEMETRY") continue;
+            var mode = p.Modulation == "AM" ? "AM" : (p.BandwidthHz <= 12500 ? "NFM" : "FM");
+            var tone = p.CtcssHz.HasValue ? "Tone" : "";
+            var rTone = p.CtcssHz.HasValue ? p.CtcssHz.Value.ToString("F1", CultureInfo.InvariantCulture) : "88.5";
+            var name = p.Label.Replace(",", " ");
+            var comment = $"{p.Band} [{string.Join("/", p.Regions)}]".Replace(",", " ");
+            sb.AppendLine($"{loc++},{name},{p.FreqHz / 1_000_000.0:F5},,0.000000,{tone},{rTone},88.5,023,NN,{mode},6.25,,{comment}");
+        }
+        return sb.ToString();
+    }
+
+    public static CampDiffResponse ComputeCampDiff(CampDiffRequest req)
+    {
+        var baseSet = new HashSet<string>(req.BaselineIds.Where(s => !string.IsNullOrWhiteSpace(s)), StringComparer.OrdinalIgnoreCase);
+        var currSet = new HashSet<string>(req.CurrentIds.Where(s => !string.IsNullOrWhiteSpace(s)), StringComparer.OrdinalIgnoreCase);
+        return new CampDiffResponse
+        {
+            NewTargets = currSet.Except(baseSet, StringComparer.OrdinalIgnoreCase).OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToList(),
+            GoneTargets = baseSet.Except(currSet, StringComparer.OrdinalIgnoreCase).OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToList(),
+            RecurringTargets = currSet.Intersect(baseSet, StringComparer.OrdinalIgnoreCase).OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToList()
+        };
+    }
+}
