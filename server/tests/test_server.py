@@ -286,6 +286,119 @@ class AirwaveServerTest(unittest.TestCase):
         self.assertEqual(chirp_st, 200)
         self.assertIn(b"Frequency", chirp_body)
 
+    def test_05_devices_rfi_retranscribe_and_simulator(self) -> None:
+        devs = self._get_json("/api/v1/devices")
+        self.assertGreaterEqual(len(devs["items"]), 1)
+
+        masks = self._get_json("/api/v1/rfi-masks")
+        self.assertGreaterEqual(len(masks["items"]), 1)
+        self.assertGreaterEqual(len(masks["items"][0]["bins"]), 1)
+
+        # Re-transcription returns 503 cleanly when AIRWAVE_WHISPER_URL is unset
+        tx_list = self._get_json("/api/v1/transmissions?limit=1")
+        tx_id = tx_list["items"][0]["id"]
+        rst, rbody, _ = self._request("POST", f"/api/v1/transmissions/{tx_id}/retranscribe")
+        self.assertEqual(rst, 503)
+        self.assertIn(b"AIRWAVE_WHISPER_URL", rbody)
+
+        # Run tools/sdr_simulator.py --once end-to-end against this server
+        repo_root = Path(__file__).resolve().parents[2]
+        before_total = self._get_json("/api/v1/sync/status")["counts"]["transmissions"]
+        sim = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "tools" / "sdr_simulator.py"),
+                "--server",
+                self.base_url,
+                "--route",
+                "morocco",
+                "--once",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(sim.returncode, 0, f"Simulator failed: {sim.stderr}")
+        after_total = self._get_json("/api/v1/sync/status")["counts"]["transmissions"]
+        self.assertEqual(after_total, before_total + 1)
+
+        sim_txs = self._get_json("/api/v1/transmissions?q=Rissani")
+        self.assertGreaterEqual(sim_txs["total"], 1)
+        self.assertTrue(sim_txs["items"][0]["has_denoised_audio"])
+
+
+class AirwaveAuthTest(unittest.TestCase):
+    port: int
+    base_url: str
+    tmp_dir: str
+    proc: subprocess.Popen[str]
+    token = "secret-overland-token-42"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp_dir = tempfile.mkdtemp(prefix="airwave_auth_test_")
+        cls.port = _find_free_port()
+        cls.base_url = f"http://127.0.0.1:{cls.port}"
+
+        repo_root = Path(__file__).resolve().parents[2]
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(repo_root / "server")
+        env["AIRWAVE_DATA_DIR"] = cls.tmp_dir
+        env["AIRWAVE_API_TOKEN"] = cls.token
+        env["AIRWAVE_SEED_DEMO"] = "0"
+
+        cls.proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "airwave_server.main:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(cls.port),
+                "--log-level",
+                "warning",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(f"{cls.base_url}/api/v1/health", timeout=1.0) as resp:
+                    if resp.status == 200:
+                        return
+            except Exception:
+                time.sleep(0.15)
+        raise RuntimeError("Auth test server failed to start")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.proc:
+            cls.proc.terminate()
+            try:
+                cls.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                cls.proc.kill()
+        shutil.rmtree(cls.tmp_dir, ignore_errors=True)
+
+    def _status_code(self, headers: dict[str, str] | None = None) -> int:
+        req = urllib.request.Request(f"{self.base_url}/api/v1/sync/status", headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    def test_bearer_token_enforcement(self) -> None:
+        self.assertEqual(self._status_code(), 401)
+        self.assertEqual(self._status_code({"Authorization": "Bearer wrong-token"}), 403)
+        self.assertEqual(self._status_code({"Authorization": f"Bearer {self.token}"}), 200)
+
 
 if __name__ == "__main__":
     unittest.main()

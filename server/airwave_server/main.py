@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from airwave_server.db import init_db
+from airwave_server.db import get_conn, init_db
+from airwave_server.events import broker
 from airwave_server.routes import presets, sync, telemetry, transmissions, trips
 from airwave_server.seed import seed_demo_data
 
@@ -18,6 +21,7 @@ WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    broker.bind_loop(asyncio.get_running_loop())
     init_db()
     if os.environ.get("AIRWAVE_SEED_DEMO", "0").strip() in {"1", "true", "TRUE", "yes"}:
         seed_demo_data()
@@ -27,7 +31,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(
     title="Airwave Log Hub",
     description="Self-hosted spatiotemporal RF archive & sync API for dual RTL-SDR Android hardware clients.",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
@@ -41,6 +45,59 @@ app.include_router(presets.router)
 @app.get("/api/v1/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "service": "airwave-log"}
+
+
+@app.get("/api/v1/devices")
+def list_devices() -> dict:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT d.*,
+                   (SELECT COUNT(*) FROM transmissions tx WHERE tx.device_id = d.id) AS transmission_count
+            FROM devices d
+            ORDER BY COALESCE(d.last_sync_utc, d.created_utc) DESC
+            """
+        ).fetchall()
+    return {"items": [dict(r) for r in rows]}
+
+
+@app.get("/api/v1/rfi-masks")
+def list_rfi_masks() -> dict:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM rfi_masks ORDER BY calibrated_utc DESC LIMIT 50"
+        ).fetchall()
+    items = []
+    for r in rows:
+        d = dict(r)
+        d["bins"] = json.loads(d.pop("bins_json", "[]") or "[]")
+        items.append(d)
+    return {"items": items}
+
+
+@app.get("/api/v1/events")
+async def sse_events(request: Request) -> StreamingResponse:
+    q = broker.subscribe()
+
+    async def stream() -> AsyncIterator[str]:
+        try:
+            yield 'event: connected\ndata: {"status":"ok"}\n\n'
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=15.0)
+                    yield msg
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            broker.unsubscribe(q)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/favicon.ico", include_in_schema=False)

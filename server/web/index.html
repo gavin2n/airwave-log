@@ -6,7 +6,7 @@
   <title>Airwave Log — Spatiotemporal RF Archive</title>
   <meta name="description" content="Self-hosted spatiotemporal radio log explorer, audio archive, and sync hub for Airwave Log dual RTL-SDR hardware clients." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect width='24' height='24' rx='5' fill='%230e1216'/%3E%3Ccircle cx='12' cy='12' r='2.4' fill='%23e5a13e'/%3E%3Cpath d='M7.5 16.5a6.4 6.4 0 0 1 0-9M16.5 7.5a6.4 6.4 0 0 1 0 9' stroke='%23e5a13e' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=2" />
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
 </head>
 <body>
   <div class="app-shell">
@@ -60,6 +60,7 @@
           <span class="sync-dot" aria-hidden="true"></span>
           <span id="sync-label">Connecting…</span>
         </span>
+        <button type="button" id="rigs-btn" class="btn btn-secondary">Rigs</button>
         <button type="button" id="digest-btn" class="btn btn-secondary">Digest</button>
         <div class="export-wrap">
           <button type="button" id="export-btn" class="btn btn-secondary" aria-haspopup="menu" aria-expanded="false">Export</button>
@@ -86,8 +87,12 @@
           </div>
           <div class="map-options">
             <label class="toggle-check">
+              <input type="checkbox" id="osm-toggle" />
+              <span>OSM</span>
+            </label>
+            <label class="toggle-check">
               <input type="checkbox" id="bbox-filter-toggle" />
-              <span>Filter to map bounds</span>
+              <span>Bounds</span>
             </label>
             <label class="toggle-check">
               <input type="checkbox" id="telemetry-toggle" checked />
@@ -208,6 +213,19 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=2"></script>
+  <!-- Rigs & RFI Masks Modal -->
+  <div class="modal-backdrop hidden" id="rigs-modal" role="dialog" aria-modal="true" aria-labelledby="rigs-title">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <h2 id="rigs-title">Synced Rigs &amp; Vehicle RFI Masks</h2>
+        <button type="button" id="rigs-close" class="btn btn-icon" aria-label="Close rigs modal">×</button>
+      </div>
+      <div class="modal-body" id="rigs-body">
+        <p class="muted">Loading devices and RFI calibrations…</p>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>

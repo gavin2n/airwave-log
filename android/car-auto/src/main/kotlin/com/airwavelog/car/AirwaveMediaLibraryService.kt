@@ -1,10 +1,13 @@
 package com.airwavelog.car
 
 import android.speech.tts.TextToSpeech
+import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
@@ -17,12 +20,12 @@ import java.util.Locale
 /**
  * Android Auto Media3 MediaLibraryService:
  * - Browsable profiles: Home Air/Marine, City Commuter, Desert Explorer.
- * - Steering-wheel Next = Skip / Temporary Lockout noisy frequency.
- * - Steering-wheel Previous = Instant Replay last captured voice clip.
+ * - ForwardingPlayer maps steering-wheel Next -> Skip/Lockout, Previous -> Replay last clip.
  * - Now Playing metadata = Active frequency + channel label + latest AI transcript.
  */
+@OptIn(UnstableApi::class)
 class AirwaveMediaLibraryService : MediaLibraryService() {
-    private var player: ExoPlayer? = null
+    private var exoPlayer: ExoPlayer? = null
     private var mediaLibrarySession: MediaLibrarySession? = null
     private var tts: TextToSpeech? = null
     var lastTranscript: String = "Scanning…"
@@ -36,9 +39,28 @@ class AirwaveMediaLibraryService : MediaLibraryService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
             .build()
 
-        player = ExoPlayer.Builder(this)
+        val base = ExoPlayer.Builder(this)
             .setAudioAttributes(attrs, /* handleAudioFocus = */ true)
             .build()
+        exoPlayer = base
+
+        val scannerPlayer = object : ForwardingPlayer(base) {
+            override fun seekToNext() {
+                onSkipLockout?.invoke()
+            }
+
+            override fun seekToNextMediaItem() {
+                onSkipLockout?.invoke()
+            }
+
+            override fun seekToPrevious() {
+                onReplayLast?.invoke()
+            }
+
+            override fun seekToPreviousMediaItem() {
+                onReplayLast?.invoke()
+            }
+        }
 
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
@@ -48,7 +70,7 @@ class AirwaveMediaLibraryService : MediaLibraryService() {
 
         mediaLibrarySession = MediaLibrarySession.Builder(
             this,
-            player!!,
+            scannerPlayer,
             object : MediaLibrarySession.Callback {
                 override fun onGetLibraryRoot(
                     session: MediaLibrarySession,
@@ -90,6 +112,21 @@ class AirwaveMediaLibraryService : MediaLibraryService() {
         ).build()
     }
 
+    fun updateNowPlaying(freqMhz: Double, label: String, transcript: String) {
+        lastTranscript = transcript
+        val item = MediaItem.Builder()
+            .setMediaId("live:%.4f".format(freqMhz))
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle("%.3f MHz · %s".format(freqMhz, label))
+                    .setArtist(transcript.take(120))
+                    .setIsPlayable(true)
+                    .setIsBrowsable(false)
+                    .build()
+            ).build()
+        exoPlayer?.setMediaItem(item)
+    }
+
     fun speakTranscriptIfEnabled(text: String, enabled: Boolean) {
         lastTranscript = text
         if (enabled && text.isNotBlank()) {
@@ -115,7 +152,7 @@ class AirwaveMediaLibraryService : MediaLibraryService() {
     override fun onDestroy() {
         tts?.shutdown()
         mediaLibrarySession?.release()
-        player?.release()
+        exoPlayer?.release()
         super.onDestroy()
     }
 }

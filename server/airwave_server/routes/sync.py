@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from airwave_server.auth import get_api_token, require_sync_auth
 from airwave_server.db import get_audio_dir, get_conn
+from airwave_server.events import broker
 from airwave_server.indexer import TranscriptionWorker, analyze_transmission, assign_thread_id, format_utc
 
 router = APIRouter(prefix="/api/v1/sync", tags=["sync"])
@@ -326,6 +327,19 @@ def sync_batch(payload: SyncBatchRequest, _: None = Depends(require_sync_auth)) 
             )
             rfi_accepted += 1
 
+    if accepted or tel_accepted or track_accepted or rfi_accepted:
+        broker.publish(
+            "sync_batch",
+            {
+                "device_id": payload.device.id,
+                "accepted": accepted,
+                "telemetry_accepted": tel_accepted,
+                "track_points_accepted": track_accepted,
+                "rfi_masks_accepted": rfi_accepted,
+                "server_time_utc": now_utc,
+            },
+        )
+
     return {
         "accepted": accepted,
         "duplicates": duplicates,
@@ -386,6 +400,11 @@ async def upload_audio(
             (filename, digest, format_utc(), tx["id"]),
         )
         tx_id = tx["id"]
+
+    broker.publish(
+        "audio_uploaded",
+        {"client_uuid": client_uuid, "variant": variant, "tx_id": tx_id},
+    )
 
     return {
         "client_uuid": client_uuid,

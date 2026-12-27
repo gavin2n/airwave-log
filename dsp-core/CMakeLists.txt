@@ -12,6 +12,8 @@ add_library(airwave_dsp_core STATIC
     src/fft_engine.cpp
     src/demodulator.cpp
     src/scanner.cpp
+    src/telemetry_decoders.cpp
+    src/pipeline.cpp
 )
 
 target_include_directories(airwave_dsp_core

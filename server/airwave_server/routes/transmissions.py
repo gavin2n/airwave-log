@@ -14,9 +14,11 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from airwave_server.db import get_audio_dir, get_conn
-from airwave_server.indexer import analyze_transmission, format_utc, parse_utc, sanitize_fts_query
+from airwave_server.events import broker
+from airwave_server.indexer import TranscriptionWorker, analyze_transmission, format_utc, parse_utc, sanitize_fts_query
 
 router = APIRouter(prefix="/api/v1", tags=["transmissions"])
+_worker = TranscriptionWorker()
 
 
 class TransmissionPatch(BaseModel):
@@ -312,6 +314,51 @@ def stream_audio(tx_id: int, variant: str = Query(default="denoised", pattern="^
     if full_path.suffix.lower() == ".opus":
         mime = "audio/ogg"
     return FileResponse(path=str(full_path), media_type=mime or "application/octet-stream", filename=rel)
+
+
+@router.post("/transmissions/{tx_id}/retranscribe")
+def retranscribe_transmission(tx_id: int) -> dict[str, Any]:
+    if not _worker.enabled:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Server re-transcription disabled. Set AIRWAVE_WHISPER_URL to a faster-whisper endpoint.",
+        )
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM transmissions WHERE id = ?", (tx_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transmission not found")
+        rel = row["denoised_audio_path"] or row["raw_audio_path"]
+        if not rel:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No audio clip stored for this transmission")
+
+        audio_dir = get_audio_dir().resolve()
+        full_path = (audio_dir / rel).resolve()
+        if full_path.parent != audio_dir or not full_path.is_file():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio file missing on disk")
+
+        result = _worker.retranscribe(full_path, language=row["language"] or "en")
+        if not result:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Whisper endpoint returned empty transcript")
+
+        analysis = analyze_transmission(result["text"], band=row["band"], freq_hz=row["freq_hz"])
+        conn.execute(
+            """
+            UPDATE transmissions
+            SET transcript = ?, transcript_source = 'server_whisper', language = ?,
+                urgency = ?, entities_json = ?, keywords_json = ?, updated_utc = ?
+            WHERE id = ?
+            """,
+            (
+                result["text"], result["language"],
+                analysis.urgency, json.dumps(analysis.entities), json.dumps(analysis.keywords),
+                format_utc(), tx_id,
+            ),
+        )
+        updated = conn.execute("SELECT * FROM transmissions WHERE id = ?", (tx_id,)).fetchone()
+
+    broker.publish("transmission_updated", {"tx_id": tx_id})
+    return _row_to_dict(updated)
 
 
 def _fetch_export_rows(

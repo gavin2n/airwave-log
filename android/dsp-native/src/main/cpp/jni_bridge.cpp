@@ -98,4 +98,60 @@ Java_com_airwavelog_dsp_NativeDspEngine_nativeIsAdcOverloaded(
     return (handle && handle->overload.is_overloaded()) ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT void JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeResetRfiMask(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr) {
+    auto* handle = reinterpret_cast<EngineHandle*>(ptr);
+    if (handle) handle->rfi_mask.reset();
+}
+
+JNIEXPORT void JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeCalibrateRfiFrame(
+    JNIEnv* env, jobject /*thiz*/, jlong ptr, jfloatArray spectrumDbfs, jlong centerFreqHz, jint sampleRateHz) {
+    auto* handle = reinterpret_cast<EngineHandle*>(ptr);
+    if (!handle || !spectrumDbfs) return;
+    const jsize n = env->GetArrayLength(spectrumDbfs);
+    airwavelog::SpectrumFrame frame;
+    frame.center_freq_hz = static_cast<uint64_t>(centerFreqHz);
+    frame.sample_rate_hz = static_cast<uint32_t>(sampleRateHz);
+    frame.power_dbfs.resize(static_cast<std::size_t>(n));
+    env->GetFloatArrayRegion(spectrumDbfs, 0, n, frame.power_dbfs.data());
+    handle->rfi_mask.add_calibration_frame(frame);
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeFinalizeRfiMask(
+    JNIEnv* env, jobject /*thiz*/, jlong ptr) {
+    auto* handle = reinterpret_cast<EngineHandle*>(ptr);
+    if (!handle) return env->NewLongArray(0);
+    handle->rfi_mask.finalize_calibration();
+    const auto& bins = handle->rfi_mask.masked_bins();
+    std::vector<jlong> freqs;
+    freqs.reserve(bins.size());
+    for (const auto& b : bins) freqs.push_back(static_cast<jlong>(b.freq_hz));
+    jlongArray out = env->NewLongArray(static_cast<jsize>(freqs.size()));
+    if (!freqs.empty()) env->SetLongArrayRegion(out, 0, static_cast<jsize>(freqs.size()), freqs.data());
+    return out;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeDetectCloseCall(
+    JNIEnv* env, jobject /*thiz*/, jlong ptr, jfloatArray spectrumDbfs, jlong centerFreqHz, jint sampleRateHz) {
+    auto* handle = reinterpret_cast<EngineHandle*>(ptr);
+    if (!handle || !spectrumDbfs) return env->NewLongArray(0);
+    const jsize n = env->GetArrayLength(spectrumDbfs);
+    airwavelog::SpectrumFrame frame;
+    frame.center_freq_hz = static_cast<uint64_t>(centerFreqHz);
+    frame.sample_rate_hz = static_cast<uint32_t>(sampleRateHz);
+    frame.power_dbfs.resize(static_cast<std::size_t>(n));
+    env->GetFloatArrayRegion(spectrumDbfs, 0, n, frame.power_dbfs.data());
+    const auto hits = handle->close_call.detect(frame, handle->rfi_mask.is_calibrated() ? &handle->rfi_mask : nullptr);
+    std::vector<jlong> freqs;
+    freqs.reserve(hits.size());
+    for (const auto& h : hits) freqs.push_back(static_cast<jlong>(h.freq_hz));
+    jlongArray out = env->NewLongArray(static_cast<jsize>(freqs.size()));
+    if (!freqs.empty()) env->SetLongArrayRegion(out, 0, static_cast<jsize>(freqs.size()), freqs.data());
+    return out;
+}
+
 }  // extern "C"

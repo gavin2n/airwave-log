@@ -17,11 +17,11 @@ venv/
 .pytest_cache/
 
 # Local runtime data
-server/data/
+/server/data/
 *.db
 *.db-wal
 *.db-shm
-data/
+/data/
 
 # OS & misc
 .DS_Store

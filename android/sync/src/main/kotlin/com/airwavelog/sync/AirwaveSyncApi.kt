@@ -21,6 +21,13 @@ data class SyncBatchResult(
     val missingAudioUuids: List<String>
 )
 
+data class SyncServerStatus(
+    val status: String,
+    val transmissionCount: Int,
+    val authRequired: Boolean,
+    val fts5Enabled: Boolean
+)
+
 /**
  * HTTP client matching server/airwave_server/routes/sync.py verbatim.
  */
@@ -39,13 +46,34 @@ class AirwaveSyncApi(
         if (apiToken.isNotBlank()) header("Authorization", "Bearer $apiToken")
     }
 
+    fun checkStatus(): SyncServerStatus {
+        val req = Request.Builder()
+            .url("$cleanBase/api/v1/sync/status")
+            .withAuth()
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("Status check failed: HTTP ${resp.code}")
+            val json = JSONObject(resp.body?.string().orEmpty())
+            val counts = json.optJSONObject("counts") ?: JSONObject()
+            val caps = json.optJSONObject("capabilities") ?: JSONObject()
+            return SyncServerStatus(
+                status = json.optString("status", "ok"),
+                transmissionCount = counts.optInt("transmissions", 0),
+                authRequired = json.optBoolean("auth_required", false),
+                fts5Enabled = caps.optBoolean("fts5", false)
+            )
+        }
+    }
+
     fun pushBatch(
         deviceId: String,
         deviceName: String,
         deviceModel: String,
         transmissions: List<TransmissionEntity>,
         telemetry: List<TelemetryEntity>,
-        tracks: List<TrackPointEntity>
+        tracks: List<TrackPointEntity>,
+        rfiMasks: List<com.airwavelog.data.RfiMaskEntity> = emptyList()
     ): SyncBatchResult {
         val bodyJson = JSONObject().apply {
             put(
@@ -54,9 +82,18 @@ class AirwaveSyncApi(
                     put("id", deviceId)
                     put("name", deviceName)
                     put("model", deviceModel)
-                    put("app_version", "0.1.0")
+                    put("app_version", "0.2.0")
                 }
             )
+            put("rfi_masks", JSONArray().apply {
+                rfiMasks.forEach { m ->
+                    put(JSONObject().apply {
+                        put("vehicle_name", m.vehicleName)
+                        put("calibrated_utc", m.calibratedUtc)
+                        put("bins", JSONArray(m.binsJson))
+                    })
+                }
+            })
             put("transmissions", JSONArray().apply {
                 transmissions.forEach { tx ->
                     put(JSONObject().apply {

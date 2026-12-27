@@ -1,16 +1,26 @@
+#include <arpa/inet.h>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <netinet/in.h>
 #include <numbers>
+#include <random>
 #include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "airwavelog/demodulator.hpp"
 #include "airwavelog/fft_engine.hpp"
 #include "airwavelog/iq_source.hpp"
+#include "airwavelog/pipeline.hpp"
 #include "airwavelog/scanner.hpp"
+#include "airwavelog/telemetry_decoders.hpp"
 
 using namespace airwavelog;
 
@@ -230,6 +240,250 @@ void test_file_iq_source_cu8_roundtrip() {
     std::filesystem::remove(path);
 }
 
+void write_bits_be(std::vector<uint8_t>& bits, std::size_t start, std::size_t len, uint64_t value) {
+    for (std::size_t i = 0; i < len; ++i) {
+        bits[start + len - 1 - i] = static_cast<uint8_t>((value >> i) & 1U);
+    }
+}
+
+void test_adsb_df17_decoders() {
+    // Real standard Mode-S DF17 callsign frame: ICAO 4840D6, callsign KLM1023
+    std::array<uint8_t, 14> id_frame = {
+        0x8D, 0x48, 0x40, 0xD6, 0x20, 0x2C, 0xC3, 0x71, 0xC3, 0x2C, 0xE0, 0x57, 0x60, 0x98};
+    CHECK(AdsbDecoder::verify_crc24(id_frame), "KLM1023 frame CRC-24 should pass");
+    const auto id_msg = AdsbDecoder::decode_df17(id_frame);
+    CHECK(id_msg.has_value(), "Should decode DF17 callsign message");
+    CHECK(AdsbDecoder::format_icao(id_msg->icao) == "4840D6", "ICAO should be 4840D6");
+    CHECK(id_msg->callsign == "KLM1023", "Callsign should be KLM1023");
+
+    // Standard DF17 airborne position frame (TC=11, even): ICAO 40621D, 38000 ft near UK
+    std::array<uint8_t, 14> pos_frame = {
+        0x8D, 0x40, 0x62, 0x1D, 0x58, 0xC3, 0x82, 0xD6, 0x90, 0xC8, 0xAC, 0x28, 0x63, 0xA7};
+    CHECK(AdsbDecoder::verify_crc24(pos_frame), "Position frame CRC-24 should pass");
+    const auto pos_msg = AdsbDecoder::decode_df17(pos_frame, 52.25, 3.9);
+    CHECK(pos_msg.has_value() && pos_msg->altitude_ft.has_value(), "Should decode altitude");
+    CHECK(*pos_msg->altitude_ft == 38000, "Expected altitude 38000 ft");
+    CHECK(pos_msg->lat.has_value() && std::fabs(*pos_msg->lat - 52.257) < 0.1,
+          "Local CPR lat should be near 52.257");
+    CHECK(pos_msg->lon.has_value() && std::fabs(*pos_msg->lon - 3.919) < 0.1,
+          "Local CPR lon should be near 3.919");
+
+    // Construct DF17 TC=19 velocity frame and verify CRC + groundspeed/heading
+    std::array<uint8_t, 14> vel_frame{};
+    vel_frame[0] = 0x8D;
+    vel_frame[1] = 0x40;
+    vel_frame[2] = 0x09;
+    vel_frame[3] = 0x3E;
+    vel_frame[4] = (19U << 3) | 1U;  // TC 19 subtype 1
+    // EW: West (1), vel = 101 => -100 kt; NS: North (0), vel = 101 => +100 kt
+    vel_frame[5] = static_cast<uint8_t>((1U << 2) | (101U >> 8));
+    vel_frame[6] = static_cast<uint8_t>(101U & 0xFFU);
+    vel_frame[7] = static_cast<uint8_t>(101U >> 3);
+    vel_frame[8] = static_cast<uint8_t>(((101U & 0x07U) << 5) | (0U << 3));
+    const uint32_t crc = AdsbDecoder::crc24(vel_frame.data(), 11);
+    vel_frame[11] = static_cast<uint8_t>((crc >> 16) & 0xFFU);
+    vel_frame[12] = static_cast<uint8_t>((crc >> 8) & 0xFFU);
+    vel_frame[13] = static_cast<uint8_t>(crc & 0xFFU);
+    const auto vel_msg = AdsbDecoder::decode_df17(vel_frame);
+    CHECK(vel_msg.has_value() && vel_msg->groundspeed_kt.has_value(), "Should decode velocity");
+    CHECK(std::fabs(*vel_msg->groundspeed_kt - 141.42) < 1.0, "Expected ~141 kt groundspeed");
+    CHECK(std::fabs(*vel_msg->heading_deg - 315.0) < 1.0, "Expected 315 deg heading (NW)");
+}
+
+void test_aprs_ax25_decoder() {
+    auto encode_addr = [](std::vector<uint8_t>& out, const std::string& call, int ssid, bool last) {
+        std::string padded = call;
+        while (padded.size() < 6) padded.push_back(' ');
+        for (int i = 0; i < 6; ++i) out.push_back(static_cast<uint8_t>(padded[i] << 1));
+        out.push_back(static_cast<uint8_t>(((ssid & 0x0F) << 1) | 0x60 | (last ? 1 : 0)));
+    };
+
+    std::vector<uint8_t> body;
+    encode_addr(body, "APRS", 0, false);
+    encode_addr(body, "CN8XX", 9, true);
+    body.push_back(0x03);  // UI Control
+    body.push_back(0xF0);  // No layer 3 PID
+    const std::string info = "!3106.14N/00400.71W>Overland Land Cruiser";
+    body.insert(body.end(), info.begin(), info.end());
+    const auto frame = AprsDecoder::append_fcs(body);
+
+    const auto pkt = AprsDecoder::decode_ax25_frame(frame);
+    CHECK(pkt.has_value(), "Valid AX.25 APRS frame should decode");
+    CHECK(pkt->source_callsign == "CN8XX-9", "Expected source CN8XX-9");
+    CHECK(pkt->dest_callsign == "APRS", "Expected dest APRS");
+    CHECK(pkt->lat.has_value() && std::fabs(*pkt->lat - 31.1023) < 0.01, "Expected Merzouga lat");
+    CHECK(pkt->lon.has_value() && std::fabs(*pkt->lon - (-4.0118)) < 0.01, "Expected Merzouga lon");
+    CHECK(pkt->comment == "Overland Land Cruiser", "Comment should match");
+
+    // Corrupt a byte and verify FCS rejects it.
+    auto bad = frame;
+    bad[5] ^= 0xFF;
+    CHECK(!AprsDecoder::decode_ax25_frame(bad).has_value(), "Corrupted frame must fail FCS");
+}
+
+void test_ais_6bit_class_a_decoder() {
+    std::vector<uint8_t> bits(168, 0);
+    write_bits_be(bits, 0, 6, 1);            // Msg type 1 (Class A)
+    write_bits_be(bits, 8, 30, 235009812);   // MMSI
+    write_bits_be(bits, 38, 4, 0);           // Under way using engine
+    write_bits_be(bits, 50, 10, 145);        // 14.5 knots
+    // lon = +1.3850 deg -> 831000 (1/10000 min)
+    write_bits_be(bits, 61, 28, static_cast<uint64_t>(831000));
+    // lat = +51.0920 deg -> 30655200 (1/10000 min)
+    write_bits_be(bits, 89, 27, static_cast<uint64_t>(30655200));
+    write_bits_be(bits, 116, 12, 2150);      // 215.0 deg COG
+
+    const std::string payload = AisDecoder::encode_6bit_payload(bits);
+    const auto rep = AisDecoder::decode_6bit_payload(payload, 0);
+    CHECK(rep.has_value(), "AIS Class A payload should decode");
+    CHECK(rep->message_type == 1, "Expected msg type 1");
+    CHECK(rep->mmsi == 235009812, "MMSI mismatch");
+    CHECK(std::fabs(rep->sog_knots - 14.5) < 0.05, "SOG mismatch");
+    CHECK(std::fabs(rep->cog_deg - 215.0) < 0.1, "COG mismatch");
+    CHECK(rep->lon.has_value() && std::fabs(*rep->lon - 1.3850) < 0.001, "Lon mismatch");
+    CHECK(rep->lat.has_value() && std::fabs(*rep->lat - 51.0920) < 0.001, "Lat mismatch");
+}
+
+void test_digital_buzz_classifier() {
+    DigitalBuzzClassifier clf;
+    // Flat broadband white noise (simulating encrypted TETRA/digital buzz)
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+    std::vector<float> buzz(8000);
+    for (float& s : buzz) s = dist(rng);
+    const auto buzz_res = clf.classify(buzz);
+    CHECK(buzz_res.is_digital_buzz, "Flat broadband constant-envelope noise should be flagged as buzz");
+
+    // Modulated human-voice-like signal (low-frequency amplitude envelope + pitch)
+    std::vector<float> voice(8000);
+    for (std::size_t i = 0; i < voice.size(); ++i) {
+        const double t = static_cast<double>(i) / 16000.0;
+        const double env = 0.5 + 0.48 * std::sin(2.0 * std::numbers::pi * 4.0 * t);
+        voice[i] = static_cast<float>(env * std::sin(2.0 * std::numbers::pi * 420.0 * t));
+    }
+    const auto voice_res = clf.classify(voice);
+    CHECK(!voice_res.is_digital_buzz, "Modulated voice-like signal must not be skipped as buzz");
+}
+
+void test_multi_vfo_voice_pipeline() {
+    ParkWindow win;
+    win.center_freq_hz = 156500000;
+    win.sample_rate_hz = 1024000;
+    win.usable_bw_hz = 900000;
+    win.channels = {
+        {"am-ch", 156700000, Modulation::AM, 25000, false, "AM Test"},
+        {"fm-ch", 156300000, Modulation::NFM, 16000, true, "FM Test"},
+    };
+    VoicePipelineConfig cfg;
+    cfg.audio_rate_hz = 16000;
+    cfg.squelch_rms_threshold = 0.04f;
+    cfg.pre_roll_ms = 250;
+    cfg.hangover_ms = 100;
+    cfg.min_utterance_ms = 150;
+    cfg.skip_digital_buzz = true;
+
+    VoicePipeline pipe(win, cfg);
+    CHECK(pipe.channel_count() == 2, "Expected 2 parallel VFO channels");
+
+    // Build 3 blocks: silence -> active dual carriers -> silence
+    constexpr std::size_t kBlockSamples = 204800;  // 200 ms @ 1.024 MSPS
+    IqBlock silence;
+    silence.center_freq_hz = win.center_freq_hz;
+    silence.sample_rate_hz = win.sample_rate_hz;
+    silence.samples.assign(kBlockSamples, {0.0f, 0.0f});
+
+    IqBlock active;
+    active.center_freq_hz = win.center_freq_hz;
+    active.sample_rate_hz = win.sample_rate_hz;
+    active.samples.resize(kBlockSamples);
+    double fm_phase = 0.0;
+    for (std::size_t i = 0; i < kBlockSamples; ++i) {
+        const double t = static_cast<double>(i) / win.sample_rate_hz;
+        const double env = 0.5 + 0.45 * std::sin(2.0 * std::numbers::pi * 6.0 * t);
+        const double am_mod = 0.4 * (1.0 + 0.8 * env * std::sin(2.0 * std::numbers::pi * 700.0 * t));
+        const double am_ang = 2.0 * std::numbers::pi * 200000.0 * t;
+        const std::complex<double> am_sig{am_mod * std::cos(am_ang), am_mod * std::sin(am_ang)};
+
+        const double fm_freq = -200000.0 + 3000.0 * env * std::sin(2.0 * std::numbers::pi * 800.0 * t);
+        fm_phase += 2.0 * std::numbers::pi * fm_freq / win.sample_rate_hz;
+        const std::complex<double> fm_sig{0.4 * std::cos(fm_phase), 0.4 * std::sin(fm_phase)};
+        active.samples[i] = {static_cast<float>(am_sig.real() + fm_sig.real()),
+                             static_cast<float>(am_sig.imag() + fm_sig.imag())};
+    }
+
+    std::vector<CapturedUtterance> captured;
+    auto cb = [&](const CapturedUtterance& u) { captured.push_back(u); };
+    pipe.process_iq_block(silence, cb);
+    pipe.process_iq_block(active, cb);
+    pipe.process_iq_block(active, cb);
+    pipe.process_iq_block(silence, cb);
+    pipe.flush(cb);
+
+    CHECK(captured.size() >= 1, "Expected at least 1 utterance captured from simultaneous VFOs");
+    CHECK(captured[0].duration_ms >= 350, "Utterance should include pre-roll lookback audio");
+}
+
+void test_rtl_tcp_source_loopback() {
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(srv_fd >= 0, "Failed to create loopback socket");
+    int opt = 1;
+    ::setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "bind failed");
+    socklen_t len = sizeof(addr);
+    CHECK(::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0, "getsockname failed");
+    const uint16_t port = ntohs(addr.sin_port);
+    CHECK(::listen(srv_fd, 1) == 0, "listen failed");
+
+    bool server_ok = false;
+    uint32_t received_freq = 0;
+    std::thread server([&]() {
+        int cli = ::accept(srv_fd, nullptr, nullptr);
+        if (cli < 0) return;
+        // Send 12-byte RTL0 header (tuner_type=5 R820T, gain_count=29)
+        uint8_t hdr[12] = {'R', 'T', 'L', '0', 0, 0, 0, 5, 0, 0, 0, 29};
+        if (::send(cli, hdr, sizeof(hdr), 0) != 12) {
+            ::close(cli);
+            return;
+        }
+        // Receive 5-byte set_center_freq command
+        uint8_t cmd[5]{};
+        if (::recv(cli, cmd, sizeof(cmd), MSG_WAITALL) == 5 && cmd[0] == 0x01) {
+            uint32_t be = 0;
+            std::memcpy(&be, cmd + 1, 4);
+            received_freq = ntohl(be);
+        }
+        // Send 8 IQ samples (16 bytes)
+        uint8_t iq[16];
+        for (int i = 0; i < 8; ++i) {
+            iq[i * 2] = 191;      // ~ +0.5
+            iq[i * 2 + 1] = 64;   // ~ -0.5
+        }
+        server_ok = (::send(cli, iq, sizeof(iq), 0) == 16);
+        ::close(cli);
+    });
+
+    RtlTcpSource src("127.0.0.1", port);
+    CHECK(src.open(), "RtlTcpSource should connect and parse RTL0 header");
+    CHECK(src.header().tuner_type == 5 && src.header().gain_count == 29, "RTL0 header mismatch");
+    CHECK(src.set_center_freq(156800000), "set_center_freq should send 5-byte frame");
+    IqBlock block;
+    CHECK(src.read_block(8, block), "read_block should read 8 IQ samples");
+    src.close();
+    server.join();
+    ::close(srv_fd);
+
+    CHECK(server_ok, "Mock rtl_tcp server send failed");
+    CHECK(received_freq == 156800000, "Mock server should receive 156.800 MHz command");
+    CHECK(block.samples.size() == 8, "Expected 8 samples");
+    CHECK(std::fabs(block.samples[0].real() - 0.5f) < 0.03f, "I sample mismatch");
+    CHECK(std::fabs(block.samples[0].imag() - (-0.5f)) < 0.03f, "Q sample mismatch");
+}
+
 }  // namespace
 
 int main() {
@@ -241,9 +495,15 @@ int main() {
     test_preroll_audio_buffer();
     test_park_window_planner();
     test_file_iq_source_cu8_roundtrip();
+    test_adsb_df17_decoders();
+    test_aprs_ax25_decoder();
+    test_ais_6bit_class_a_decoder();
+    test_digital_buzz_classifier();
+    test_multi_vfo_voice_pipeline();
+    test_rtl_tcp_source_loopback();
 
     if (g_failures == 0) {
-        std::cout << "All 8 airwave_dsp_core tests passed.\n";
+        std::cout << "All 14 airwave_dsp_core tests passed.\n";
         return EXIT_SUCCESS;
     }
     std::cerr << g_failures << " test(s) failed.\n";

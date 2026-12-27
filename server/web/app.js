@@ -73,6 +73,8 @@
     },
     showTelemetry: true,
     showTracks: true,
+    showOsm: false,
+    tileCache: new Map(),
     map: {
       centerLon: 1.5,
       centerLat: 42.2,
@@ -475,8 +477,52 @@
       ctx.stroke();
     }
 
+    // Optional OSM dark-muted tile underlay (OFF by default for 100% offline use)
+    if (state.showOsm) {
+      const osmZoom = Math.max(3, Math.min(12, Math.round(state.map.zoom + 3)));
+      const n = Math.pow(2, osmZoom);
+      const b = getMapBounds();
+      const lon2x = (lon) => Math.floor(((lon + 180) / 360) * n);
+      const lat2y = (lat) => {
+        const rad = (Math.max(-85, Math.min(85, lat)) * Math.PI) / 180;
+        return Math.floor(((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n);
+      };
+      const tile2lon = (tx) => (tx / n) * 360 - 180;
+      const tile2lat = (ty) => {
+        const m = Math.PI - (2 * Math.PI * ty) / n;
+        return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(m) - Math.exp(-m)));
+      };
+      const minX = Math.max(0, lon2x(b.min_lon));
+      const maxX = Math.min(n - 1, lon2x(b.max_lon));
+      const minY = Math.max(0, lat2y(b.max_lat));
+      const maxY = Math.min(n - 1, lat2y(b.min_lat));
+      if ((maxX - minX + 1) * (maxY - minY + 1) <= 36) {
+        ctx.save();
+        ctx.filter = "invert(0.92) hue-rotate(180deg) brightness(0.72) contrast(0.9)";
+        for (let tx = minX; tx <= maxX; tx++) {
+          for (let ty = minY; ty <= maxY; ty++) {
+            const key = `${osmZoom}/${tx}/${ty}`;
+            let img = state.tileCache.get(key);
+            if (!img) {
+              img = new Image();
+              img.crossOrigin = "anonymous";
+              img.onload = () => drawMap();
+              img.src = `https://tile.openstreetmap.org/${key}.png`;
+              state.tileCache.set(key, img);
+            }
+            if (img.complete && img.naturalWidth > 0) {
+              const [x0, y0] = project(tile2lon(tx), tile2lat(ty), w, h);
+              const [x1, y1] = project(tile2lon(tx + 1), tile2lat(ty + 1), w, h);
+              ctx.drawImage(img, x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
+            }
+          }
+        }
+        ctx.restore();
+      }
+    }
+
     // Coastlines / Landmasses
-    ctx.fillStyle = "#17202a";
+    ctx.fillStyle = state.showOsm ? "rgba(23, 32, 42, 0.25)" : "#17202a";
     ctx.strokeStyle = "#324354";
     ctx.lineWidth = 1.2;
     COASTLINES.forEach((ring) => {
@@ -770,6 +816,19 @@
       el("export-btn").setAttribute("aria-expanded", "false");
     });
 
+    // OSM tile overlay toggle
+    el("osm-toggle").addEventListener("change", (e) => {
+      state.showOsm = e.target.checked;
+      drawMap();
+    });
+
+    // Rigs & RFI modal
+    el("rigs-btn").addEventListener("click", openRigsModal);
+    el("rigs-close").addEventListener("click", () => el("rigs-modal").classList.add("hidden"));
+    el("rigs-modal").addEventListener("click", (e) => {
+      if (e.target === el("rigs-modal")) el("rigs-modal").classList.add("hidden");
+    });
+
     // Digest modal
     el("digest-btn").addEventListener("click", openDigest);
     el("digest-close").addEventListener("click", () => el("digest-modal").classList.add("hidden"));
@@ -907,6 +966,88 @@
     window.addEventListener("resize", drawMap);
   }
 
+  async function openRigsModal() {
+    const modal = el("rigs-modal");
+    const body = el("rigs-body");
+    modal.classList.remove("hidden");
+    body.innerHTML = '<p class="muted">Loading devices and RFI calibrations…</p>';
+
+    try {
+      const [devRes, maskRes] = await Promise.all([
+        fetchJson("/api/v1/devices"),
+        fetchJson("/api/v1/rfi-masks"),
+      ]);
+      const devices = devRes.items || [];
+      const masks = maskRes.items || [];
+      const serverOrigin = window.location.origin;
+
+      const devHtml = devices.length
+        ? devices.map((d) => `
+            <div class="rig-row">
+              <div>
+                <strong>${escapeHtml(d.name)}</strong>
+                <span>${escapeHtml(d.id)} · ${escapeHtml(d.model || "Android")} · v${escapeHtml(d.app_version || "—")}</span>
+              </div>
+              <div>
+                <strong>${d.transmission_count ?? 0} logs</strong>
+                <span>${fmtTimeShort(d.last_sync_utc)}</span>
+              </div>
+            </div>
+          `).join("")
+        : '<p class="muted">No hardware clients synced yet.</p>';
+
+      const maskHtml = masks.length
+        ? masks.map((m) => `
+            <div class="rig-row" style="display:block;">
+              <div style="display:flex;justify-content:space-between;">
+                <strong>${escapeHtml(m.vehicle_name)}</strong>
+                <span>${fmtTimeShort(m.calibrated_utc)}</span>
+              </div>
+              <div class="rfi-bins">
+                ${(m.bins || []).map((b) => `<span class="badge">${(b.freq_hz / 1_000_000).toFixed(3)} MHz (${Number(b.power_db).toFixed(1)} dB)</span>`).join("")}
+              </div>
+            </div>
+          `).join("")
+        : '<p class="muted">No RFI spur masks uploaded yet.</p>';
+
+      body.innerHTML = `
+        <h3 class="rig-section-title">Synced Hardware Clients (${devices.length})</h3>
+        ${devHtml}
+        <h3 class="rig-section-title">Vehicle RFI Spur Masks (${masks.length})</h3>
+        ${maskHtml}
+        <h3 class="rig-section-title">Android Tablet Pairing &amp; Bench Test</h3>
+        <p class="muted" style="margin:0;">Enter this URL in the Android app's <strong>Overland &amp; Sync</strong> tab (or use Tailscale/WireGuard):</p>
+        <pre class="code-snippet">${escapeHtml(serverOrigin)}
+python3 tools/sdr_simulator.py --server ${escapeHtml(serverOrigin)} --route morocco --count 3</pre>
+      `;
+    } catch (err) {
+      body.innerHTML = `<p class="muted">Failed to load hardware status: ${escapeHtml(err.message)}</p>`;
+    }
+  }
+
+  function flashSyncPill() {
+    const pill = el("sync-status");
+    pill.classList.add("live-flash");
+    setTimeout(() => pill.classList.remove("live-flash"), 900);
+  }
+
+  function connectLiveEvents() {
+    if (typeof EventSource === "undefined") return;
+    const es = new EventSource("/api/v1/events");
+    const refresh = () => {
+      flashSyncPill();
+      loadSyncStatus();
+      loadTrips();
+      loadData(true);
+    };
+    es.addEventListener("sync_batch", refresh);
+    es.addEventListener("audio_uploaded", refresh);
+    es.addEventListener("transmission_updated", refresh);
+    es.onerror = () => {
+      // EventSource reconnects automatically.
+    };
+  }
+
   function updateCoordsBadge() {
     el("map-coords").textContent =
       `${state.map.centerLat.toFixed(4)}°, ${state.map.centerLon.toFixed(4)}° · z${state.map.zoom.toFixed(1)}`;
@@ -918,6 +1059,7 @@
     await loadSyncStatus();
     await loadTrips();
     await loadData(true);
+    connectLiveEvents();
   }
 
   init();

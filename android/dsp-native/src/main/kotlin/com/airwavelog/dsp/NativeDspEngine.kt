@@ -24,6 +24,16 @@ class NativeDspEngine : Closeable {
 
     fun isAdcOverloaded(): Boolean = nativeIsAdcOverloaded(handle)
 
+    fun resetRfiMask() = nativeResetRfiMask(handle)
+
+    fun calibrateRfiFrame(spectrumDbfs: FloatArray, centerFreqHz: Long, sampleRateHz: Int = 2_048_000) =
+        nativeCalibrateRfiFrame(handle, spectrumDbfs, centerFreqHz, sampleRateHz)
+
+    fun finalizeRfiMask(): LongArray = nativeFinalizeRfiMask(handle)
+
+    fun detectCloseCall(spectrumDbfs: FloatArray, centerFreqHz: Long, sampleRateHz: Int = 2_048_000): LongArray =
+        nativeDetectCloseCall(handle, spectrumDbfs, centerFreqHz, sampleRateHz)
+
     override fun close() {
         if (handle != 0L) {
             nativeDestroy(handle)
@@ -38,6 +48,10 @@ class NativeDspEngine : Closeable {
     private external fun nativeConfigureUsbFd(ptr: Long, fd: Int, ppmOffset: Int, isHunterRole: Boolean): Boolean
     private external fun nativeReadSpectrumDbfs(ptr: Long, centerFreqHz: Long, sampleRateHz: Int): FloatArray?
     private external fun nativeIsAdcOverloaded(ptr: Long): Boolean
+    private external fun nativeResetRfiMask(ptr: Long)
+    private external fun nativeCalibrateRfiFrame(ptr: Long, spectrumDbfs: FloatArray, centerFreqHz: Long, sampleRateHz: Int)
+    private external fun nativeFinalizeRfiMask(ptr: Long): LongArray
+    private external fun nativeDetectCloseCall(ptr: Long, spectrumDbfs: FloatArray, centerFreqHz: Long, sampleRateHz: Int): LongArray
 
     companion object {
         init {

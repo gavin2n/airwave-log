@@ -85,9 +85,9 @@ html, body {
 }
 
 .search-form {
-  flex: 1 1 175px;
-  max-width: 240px;
-  min-width: 135px;
+  flex: 1 1 155px;
+  max-width: 225px;
+  min-width: 120px;
 }
 
 .search-form input,
@@ -117,23 +117,23 @@ select:focus,
 .filter-controls {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex: 0 1 auto;
   min-width: 0;
 }
 
 #trip-select {
-  width: 165px;
-  max-width: 165px;
+  width: 150px;
+  max-width: 150px;
   text-overflow: ellipsis;
 }
 
 #band-select {
-  max-width: 105px;
+  max-width: 100px;
 }
 
 #urgency-select {
-  max-width: 128px;
+  max-width: 122px;
 }
 
 #starred-toggle {
@@ -144,7 +144,7 @@ select:focus,
 .bar-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   margin-left: auto;
   flex-shrink: 0;
   white-space: nowrap;
@@ -161,6 +161,12 @@ select:focus,
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
+  transition: border-color 0.25s ease, color 0.25s ease;
+}
+
+.sync-pill.live-flash {
+  border-color: var(--emerald);
+  color: var(--text-primary);
 }
 
 .sync-dot {
@@ -874,6 +880,60 @@ select:focus,
 
 .digest-highlight.watch {
   border-left-color: var(--amber);
+}
+
+.rig-section-title {
+  margin: 12px 0 6px 0;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.rig-section-title:first-child {
+  margin-top: 0;
+}
+
+.rig-row {
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.rig-row strong {
+  display: block;
+  font-size: 12.5px;
+}
+
+.rig-row span {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.rfi-bins {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 5px;
+}
+
+.code-snippet {
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 8px 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--teal);
+  overflow-x: auto;
+  margin: 6px 0 0 0;
 }
 
 @media (max-width: 960px) {

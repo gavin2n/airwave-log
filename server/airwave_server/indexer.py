@@ -170,7 +170,45 @@ class TranscriptionWorker:
         return bool(self.whisper_url)
 
     def retranscribe(self, audio_path: Path, language: str = "en") -> dict[str, Any] | None:
-        # Left intentionally lightweight in the zero-dependency core;
-        # sidecar deployments can enable HTTP submission via AIRWAVE_WHISPER_URL.
-        _ = (audio_path, language)
-        return None
+        """POST audio to an OpenAI / faster-whisper-server compatible endpoint."""
+        if not self.whisper_url or not audio_path.is_file():
+            return None
+
+        import json
+        import urllib.request
+        import uuid
+
+        boundary = f"----AirwaveWhisper{uuid.uuid4().hex}"
+        audio_bytes = audio_path.read_bytes()
+        parts: list[bytes] = []
+
+        def add_field(name: str, value: str) -> None:
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n".encode("utf-8")
+            )
+
+        add_field("language", language or "en")
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{audio_path.name}"\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n".encode("utf-8")
+            + audio_bytes
+            + b"\r\n"
+        )
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(parts)
+
+        req = urllib.request.Request(
+            self.whisper_url,
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            return None
+        return {"text": text, "language": str(payload.get("language") or language or "en")}
