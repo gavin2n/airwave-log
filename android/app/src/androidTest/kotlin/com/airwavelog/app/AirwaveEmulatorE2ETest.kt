@@ -132,12 +132,15 @@ class AirwaveEmulatorE2ETest {
 
         // 1. JNI -> C++20 rtl_tcp -> 1090 MHz ADS-B decode from host Virtual Stick #2
         var decodedCallsign: String? = null
+        var attempts = 0
         NativeDspEngine().use { dsp ->
             assertTrue("Failed to open rtl_tcp at $host:$rtlPort", dsp.openRtlTcp(host, rtlPort))
             assertTrue("Failed to set 2 MSPS sample rate", dsp.setSampleRate(2_000_000))
             assertTrue("Failed to tune 1090 MHz", dsp.setCenterFreq(1_090_000_000L))
-            // Allow several reads so post-retune IQ block arrives
-            for (attempt in 0 until 12) {
+            // Drain any pre-retune 446.1 MHz blocks buffered in the emulator 10.0.2.2 NAT socket.
+            val deadlineMs = System.currentTimeMillis() + 8_000L
+            while (attempts < 150 && System.currentTimeMillis() < deadlineMs) {
+                attempts++
                 val hit = dsp.detectAdsbCallsign()
                 if (!hit.isNullOrBlank() && hit.contains("KLM1023")) {
                     decodedCallsign = hit
@@ -146,7 +149,10 @@ class AirwaveEmulatorE2ETest {
             }
             dsp.closeSource()
         }
-        assertNotNull("Expected KLM1023 ADS-B decode from virtual rtl_tcp at $host:$rtlPort", decodedCallsign)
+        assertNotNull(
+            "Expected KLM1023 ADS-B decode from virtual rtl_tcp at $host:$rtlPort after $attempts blocks",
+            decodedCallsign
+        )
 
         // 2. Write real PCM16 WAV clip and push Transmission + RFI mask + WAV via AirwaveSyncApi
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext

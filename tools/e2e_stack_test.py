@@ -167,16 +167,16 @@ class SseCollector:
             if not self._stop.is_set():
                 pass
 
-    def wait_for(self, event_name: str, timeout: float = 8.0) -> dict[str, Any]:
+    def wait_for(self, event_name: str, timeout: float = 8.0, predicate: Any = None) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self._lock:
                 for name, payload in self.events:
-                    if name == event_name:
+                    if name == event_name and (predicate is None or predicate(payload)):
                         return payload
             time.sleep(0.05)
         with self._lock:
-            seen = [n for n, _ in self.events]
+            seen = [(n, p) for n, p in self.events]
         raise AssertionError(f"Timed out waiting for SSE event '{event_name}'. Seen: {seen}")
 
     def stop(self) -> None:
@@ -261,7 +261,8 @@ def _verify_playwright_ui(
         if verbose:
             print(f"  [ui] Rigs modal verified (device + {expected_rfi_mhz} MHz RFI spur)")
 
-        # Digest modal shows Activity by Band
+        # Select the Atlas E2E trip and verify Digest modal shows Activity by Band
+        page.select_option("#trip-select", "trip-e2e-morocco")
         page.click("#digest-btn")
         page.wait_for_selector("#digest-modal:not(.hidden)", timeout=5_000)
         page.wait_for_function(
@@ -504,6 +505,30 @@ def run_e2e(skip_browser: bool = False, require_browser: bool = False, verbose: 
             assert retry_res["rfi_masks_accepted"] == 0, f"Expected idempotent rfi_masks_accepted=0, got {retry_res}"
             assert retry_res["missing_audio_uuids"] == [], f"Expected empty missing_audio_uuids, got {retry_res}"
 
+            # Regression check: sync batch referencing an unseen trip_id without a trip object must auto-create it (no FK 500)
+            orphan_code, orphan_res = _http_json(
+                f"{base_url}/api/v1/sync/batch",
+                method="POST",
+                payload={
+                    "device": batch_payload["device"],
+                    "transmissions": [
+                        {
+                            "client_uuid": "e2e-orphan-trip-0001",
+                            "trip_id": "trip-unseen-placeholder",
+                            "started_utc": "2026-12-26T08:17:00Z",
+                            "freq_hz": 446_093_750,
+                            "band": "PMR446",
+                            "transcript": "Orphan trip regression check",
+                        }
+                    ],
+                },
+            )
+            assert orphan_code == 200 and orphan_res["accepted"] == 1, f"Orphan trip_id failed: {orphan_code} {orphan_res}"
+            orphan_list_code, orphan_list = _http_json(f"{base_url}/api/v1/transmissions?q=Orphan")
+            assert orphan_list_code == 200 and orphan_list["total"] == 1
+            orphan_id = orphan_list["items"][0]["id"]
+            _http_json(f"{base_url}/api/v1/transmissions/{orphan_id}", method="DELETE")
+
             # FTS5 search + bbox filter
             code_q, search_res = _http_json(f"{base_url}/api/v1/transmissions?q=Tichka&min_lat=30&max_lat=32&min_lon=-8&max_lon=-7")
             assert code_q == 200 and search_res["total"] == 1
@@ -553,7 +578,7 @@ def run_e2e(skip_browser: bool = False, require_browser: bool = False, verbose: 
                 else:
                     expected_rfi_mhz = f"{masked_freqs[0] / 1_000_000.0:.3f}"
                     _verify_playwright_ui(base_url, decoded_callsign, expected_rfi_mhz, audio_dir, verbose=verbose)
-                    ev_del = sse.wait_for("transmission_deleted")
+                    ev_del = sse.wait_for("transmission_deleted", predicate=lambda p: p.get("tx_id") == tx_id)
                     assert ev_del["tx_id"] == tx_id, f"Unexpected transmission_deleted SSE: {ev_del}"
                     ran_browser = True
                     if verbose:
@@ -562,7 +587,7 @@ def run_e2e(skip_browser: bool = False, require_browser: bool = False, verbose: 
             if not ran_browser:
                 del_code, del_res = _http_json(f"{base_url}/api/v1/transmissions/{tx_id}", method="DELETE")
                 assert del_code == 200 and del_res["deleted_id"] == tx_id
-                ev_del = sse.wait_for("transmission_deleted")
+                ev_del = sse.wait_for("transmission_deleted", predicate=lambda p: p.get("tx_id") == tx_id)
                 assert ev_del["tx_id"] == tx_id
                 assert len(list(audio_dir.glob("*.wav"))) == 0
 
