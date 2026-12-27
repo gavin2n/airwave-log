@@ -45,8 +45,7 @@ GeofenceMatch GeofenceSelector::classify(double lat, double lon) {
         const bool is_desert = lat < 31.5 && lon > -7.5;
         const auto hint = (is_marrakech || is_casa)
                               ? OperatingProfileHint::CITY
-                              : (is_desert ? OperatingProfileHint::DESERT
-                                           : OperatingProfileHint::DESERT);
+                              : OperatingProfileHint::DESERT;
         return {RegionCode::NAFRICA, "NAFRICA", hint,
                 is_marrakech ? "Marrakech"
                              : (is_casa ? "Casablanca"
@@ -93,15 +92,11 @@ CtcssResult CtcssDetector::detect(const std::vector<float>& raw_fm_audio,
     if (raw_fm_audio.size() < 400 || sample_rate_hz <= 0.0f) return res;
 
     const auto& tones = standard_tones_hz();
-    std::vector<float> powers;
-    powers.reserve(tones.size());
-
     float best_power = 0.0f;
     float best_tone = 0.0f;
     double sum_power = 0.0;
     for (float f : tones) {
         const float p = goertzel_power(raw_fm_audio, sample_rate_hz, f);
-        powers.push_back(p);
         sum_power += static_cast<double>(p);
         if (p > best_power) {
             best_power = p;

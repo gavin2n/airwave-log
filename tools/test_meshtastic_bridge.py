@@ -116,6 +116,58 @@ class TestMeshtasticBridge(unittest.TestCase):
         finally:
             srv.server_close()
 
+    def test_dispatch_retries_after_send_failure(self) -> None:
+        from collections import OrderedDict
+
+        def fake_fetch(url: str, _token: str) -> dict:
+            if "/transmissions" in url:
+                return {
+                    "items": [
+                        {
+                            "client_uuid": "tx-retry-1",
+                            "freq_hz": 156800000,
+                            "channel_label": "Ch 16",
+                            "urgency": "EMERGENCY",
+                            "transcript": "Vessel taking on water",
+                        }
+                    ]
+                }
+            return {"alerts": []}
+
+        seen_tx: OrderedDict[str, bool] = OrderedDict()
+        seen_fol: OrderedDict[str, bool] = OrderedDict()
+        attempts = 0
+        delivered: list[str] = []
+
+        def flaky_send(msg: str) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("serial timeout")
+            delivered.append(msg)
+
+        pending1 = mb.collect_pending_alerts("http://mock", "", "WATCH", True, mb.DEFAULT_EU_868_RANGE, seen_tx, seen_fol, fake_fetch)
+        self.assertEqual(len(pending1), 1)
+        mb.dispatch_alerts(pending1, flaky_send, seen_tx, seen_fol, min_interval=0.0, last_send=0.0, rate_limit=False)
+        self.assertEqual(delivered, [])
+        self.assertNotIn("tx-retry-1", seen_tx)
+
+        pending2 = mb.collect_pending_alerts("http://mock", "", "WATCH", True, mb.DEFAULT_EU_868_RANGE, seen_tx, seen_fol, fake_fetch)
+        self.assertEqual(len(pending2), 1)
+        mb.dispatch_alerts(pending2, flaky_send, seen_tx, seen_fol, min_interval=0.0, last_send=0.0, rate_limit=False)
+        self.assertEqual(len(delivered), 1)
+        self.assertIn("tx-retry-1", seen_tx)
+
+        pending3 = mb.collect_pending_alerts("http://mock", "", "WATCH", True, mb.DEFAULT_EU_868_RANGE, seen_tx, seen_fol, fake_fetch)
+        self.assertEqual(pending3, [])
+
+    def test_validate_http_url_rejects_bad_scheme(self) -> None:
+        self.assertEqual(mb._validate_http_url("http://127.0.0.1:8765/", "--server"), "http://127.0.0.1:8765")
+        with self.assertRaises(ValueError):
+            mb._validate_http_url("file:///etc/passwd", "--server")
+        with self.assertRaises(ValueError):
+            mb._validate_http_url("ftp://example.com", "--webhook-url")
+
 
 if __name__ == "__main__":
     unittest.main()

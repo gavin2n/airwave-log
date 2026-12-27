@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.airwavelog.ai.LiveAudioPlayer
@@ -356,7 +357,7 @@ private fun HomeMonitorTab(
     val quickTunes = listOf(
         "156.800 Marine" to 156_800_000L,
         "121.500 Air" to 121_500_000L,
-        "446.094 PMR" to 446_100_000L,
+        "446.094 PMR" to 446_093_750L,
         "1090 ADS-B" to 1_090_000_000L
     )
 
@@ -658,6 +659,7 @@ private fun OverlandSyncTab(
             value = apiToken,
             onValueChange = { apiToken = it },
             label = { Text("Optional Bearer API Token") },
+            visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier.fillMaxWidth()
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -761,6 +763,7 @@ private fun OverlandSyncTab(
                             )
                         )
                     }
+                    SyncScheduler.enqueueImmediateSync(ctx)
                     statusMsg = if (rtlConnected) "Calibrated live RFI spurs & queued for sync." else "Saved sample RFI mask (connect rtl_tcp for live scan)."
                     onStatusMessage(statusMsg)
                 }

@@ -19,9 +19,13 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 
 # Local runtime data
 /server/data/
+/server-dotnet/data/
+/android/dsp-native/third_party/
 *.db
 *.db-wal
 *.db-shm
@@ -32,3 +36,5 @@ venv/
 Thumbs.db
 *.swp
 .env
+.env.*
+!.env.example

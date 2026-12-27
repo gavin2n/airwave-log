@@ -11,7 +11,7 @@ internal static class DemoSeed
             Device = new DevicePayload { Id = "demo-tablet-uk-ma", Name = "Galaxy Tab Active (Demo)", Model = "SM-T636B", AppVersion = "1.0.0" },
             Trip = new TripPayload
             {
-                Id = "trip-uk-channel-2026",
+                Id = "trip-uk-channel-home",
                 Name = "UK English Channel Base",
                 Mode = "HOME",
                 Region = "UK",
@@ -22,7 +22,7 @@ internal static class DemoSeed
             [
                 new TransmissionPayload
                 {
-                    ClientUuid = "demo-uk-mar16-1", TripId = "trip-uk-channel-2026",
+                    ClientUuid = "demo-uk-mar16-1", TripId = "trip-uk-channel-home",
                     StartedUtc = "2026-12-26T06:15:00Z", EndedUtc = "2026-12-26T06:15:06Z", DurationMs = 6000,
                     FreqHz = 156800000, Modulation = "NFM", BandwidthHz = 16000,
                     ChannelLabel = "Marine Ch 16 Distress/Hailing", Band = "MARINE", Mode = "HOME",
@@ -32,7 +32,7 @@ internal static class DemoSeed
                 },
                 new TransmissionPayload
                 {
-                    ClientUuid = "demo-uk-air1215-1", TripId = "trip-uk-channel-2026",
+                    ClientUuid = "demo-uk-air1215-1", TripId = "trip-uk-channel-home",
                     StartedUtc = "2026-12-26T06:18:00Z", EndedUtc = "2026-12-26T06:18:05Z", DurationMs = 5000,
                     FreqHz = 124600000, Modulation = "AM", BandwidthHz = 25000,
                     ChannelLabel = "London Information (S)", Band = "AIRBAND", Mode = "HOME",
@@ -44,13 +44,13 @@ internal static class DemoSeed
             [
                 new TelemetryPayload
                 {
-                    ClientUuid = "demo-adsb-klm1023", TripId = "trip-uk-channel-2026",
+                    ClientUuid = "demo-adsb-klm1023", TripId = "trip-uk-channel-home",
                     Source = "ADSB", TargetId = "4840D6", CallsignOrName = "KLM1023",
                     ObservedUtc = "2026-12-26T06:16:30Z", Lat = 51.18, Lon = 1.42, AltM = 11582
                 },
                 new TelemetryPayload
                 {
-                    ClientUuid = "demo-ais-dover", TripId = "trip-uk-channel-2026",
+                    ClientUuid = "demo-ais-dover", TripId = "trip-uk-channel-home",
                     Source = "AIS", TargetId = "235009123", CallsignOrName = "PRIDE OF DOVER",
                     ObservedUtc = "2026-12-26T06:16:00Z", Lat = 51.08, Lon = 1.48, AltM = 0
                 }

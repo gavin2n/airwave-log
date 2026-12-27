@@ -28,15 +28,26 @@ class CotPublisher(
 
         fun escapeXml(raw: String): String = buildString(raw.length) {
             for (c in raw) {
-                when (c) {
-                    '&' -> append("&amp;")
-                    '<' -> append("&lt;")
-                    '>' -> append("&gt;")
-                    '"' -> append("&quot;")
-                    '\'' -> append("&apos;")
+                when {
+                    c == '\r' || c == '\n' || c == '\t' -> append(' ')
+                    c.code < 0x20 || c.code == 0x7F -> Unit
+                    c == '&' -> append("&amp;")
+                    c == '<' -> append("&lt;")
+                    c == '>' -> append("&gt;")
+                    c == '"' -> append("&quot;")
+                    c == '\'' -> append("&apos;")
                     else -> append(c)
                 }
             }
+        }
+
+        private fun truncateSafe(raw: String, maxLen: Int): String {
+            val s = raw.trim()
+            if (s.length <= maxLen) return s
+            if (maxLen < 4) return s.take(maxLen)
+            var end = maxLen - 3
+            if (end > 0 && Character.isHighSurrogate(s[end - 1])) end--
+            return s.substring(0, end) + "..."
         }
 
         fun mapCotType(bandOrSource: String, urgency: String = "NORMAL"): String {
@@ -63,24 +74,27 @@ class CotPublisher(
             observedIso: String? = null,
             staleSeconds: Long = DEFAULT_STALE_SECONDS
         ): String {
+            require(lat.isFinite() && lat in -90.0..90.0) { "Invalid latitude: $lat" }
+            require(lon.isFinite() && lon in -180.0..180.0) { "Invalid longitude: $lon" }
+            val safeAlt = if (altM.isFinite()) altM else 0.0
             val start = runCatching {
                 if (observedIso.isNullOrBlank()) Instant.now() else Instant.parse(observedIso)
             }.getOrElse { Instant.now() }
             val clampedStale = staleSeconds.coerceIn(30L, 86_400L)
             val stale = start.plus(clampedStale, ChronoUnit.SECONDS)
-            val trackXml = if (headingDeg != null || speedMps != null) {
-                val course = String.format(Locale.US, "%.1f", headingDeg ?: 0.0)
-                val speed = String.format(Locale.US, "%.1f", speedMps ?: 0.0)
+            val trackXml = if ((headingDeg != null && headingDeg.isFinite()) || (speedMps != null && speedMps.isFinite())) {
+                val course = String.format(Locale.US, "%.1f", if (headingDeg != null && headingDeg.isFinite()) headingDeg else 0.0)
+                val speed = String.format(Locale.US, "%.1f", if (speedMps != null && speedMps.isFinite()) speedMps else 0.0)
                 "<track course=\"$course\" speed=\"$speed\"/>"
             } else {
                 ""
             }
-            val safeRemarks = remarks.trim().let { if (it.length > 200) it.take(197) + "..." else it }
+            val safeRemarks = truncateSafe(remarks, 200)
             return "<event version=\"2.0\" uid=\"${escapeXml(uid)}\" type=\"${escapeXml(cotType)}\" " +
                 "time=\"$start\" start=\"$start\" stale=\"$stale\" how=\"m-g\">" +
                 "<point lat=\"${String.format(Locale.US, "%.6f", lat)}\" " +
                 "lon=\"${String.format(Locale.US, "%.6f", lon)}\" " +
-                "hae=\"${String.format(Locale.US, "%.1f", altM)}\" ce=\"9999999.0\" le=\"9999999.0\"/>" +
+                "hae=\"${String.format(Locale.US, "%.1f", safeAlt)}\" ce=\"9999999.0\" le=\"9999999.0\"/>" +
                 "<detail><contact callsign=\"${escapeXml(callsign)}\"/>$trackXml" +
                 "<remarks>${escapeXml(safeRemarks)}</remarks></detail></event>"
         }
@@ -88,9 +102,11 @@ class CotPublisher(
 
     /** Sends a single CoT XML datagram on the caller's thread (must be off the UI thread). */
     fun sendRawEvent(xml: String): Result<Unit> = runCatching {
+        val targetPort = port
+        require(targetPort in 1..65535) { "Invalid CoT UDP port: $targetPort" }
         val bytes = xml.toByteArray(Charsets.UTF_8)
         val addr = InetAddress.getByName(host.trim().ifBlank { DEFAULT_MULTICAST_HOST })
-        val packet = DatagramPacket(bytes, bytes.size, addr, port)
+        val packet = DatagramPacket(bytes, bytes.size, addr, targetPort)
         if (addr.isMulticastAddress) {
             MulticastSocket().use { sock ->
                 sock.timeToLive = 4

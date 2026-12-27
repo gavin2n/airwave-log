@@ -4,21 +4,32 @@ import csv
 import io
 import json
 import mimetypes
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
 
-from fastapi import APIRouter, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
+from airwave_server.auth import require_sync_auth
 from airwave_server.db import get_audio_dir, get_conn
 from airwave_server.events import broker
 from airwave_server.indexer import TranscriptionWorker, analyze_transmission, format_utc, parse_utc, sanitize_fts_query
 
 router = APIRouter(prefix="/api/v1", tags=["transmissions"])
 _worker = TranscriptionWorker()
+
+
+def _csv_cell(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    cleaned = value.replace("\r", " ").replace("\n", " ")
+    if cleaned and cleaned[0] in ("=", "+", "-", "@", "\t"):
+        return "'" + cleaned
+    return cleaned
 
 
 class TransmissionPatch(BaseModel):
@@ -423,10 +434,11 @@ def _fetch_export_rows(
     mode: str | None,
     urgency: str | None,
     trip_id: str | None,
+    starred: bool | None = None,
 ) -> list[dict[str, Any]]:
     where_sql, params, use_fts = _build_filter_sql(
         q=q, min_lat=min_lat, max_lat=max_lat, min_lon=min_lon, max_lon=max_lon,
-        start_utc=start_utc, end_utc=end_utc, band=band, mode=mode, urgency=urgency, trip_id=trip_id,
+        start_utc=start_utc, end_utc=end_utc, band=band, mode=mode, urgency=urgency, trip_id=trip_id, starred=starred,
     )
     from_sql = (
         "FROM transmissions t JOIN transmissions_fts ON transmissions_fts.rowid = t.id"
@@ -439,6 +451,13 @@ def _fetch_export_rows(
             params,
         ).fetchall()
     return [_row_to_dict(r) for r in rows]
+
+
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _escape_xml(value: str) -> str:
+    return escape(_XML_CTRL_RE.sub("", value or ""))
 
 
 @router.get("/export/geojson")
@@ -454,8 +473,9 @@ def export_geojson(
     mode: str | None = None,
     urgency: str | None = None,
     trip_id: str | None = None,
+    starred: bool | None = None,
 ) -> Response:
-    items = _fetch_export_rows(q, min_lat, max_lat, min_lon, max_lon, start_utc, end_utc, band, mode, urgency, trip_id)
+    items = _fetch_export_rows(q, min_lat, max_lat, min_lon, max_lon, start_utc, end_utc, band, mode, urgency, trip_id, starred)
     features = []
     for it in items:
         if it["lat"] is None or it["lon"] is None:
@@ -501,8 +521,9 @@ def export_gpx(
     mode: str | None = None,
     urgency: str | None = None,
     trip_id: str | None = None,
+    starred: bool | None = None,
 ) -> Response:
-    items = _fetch_export_rows(q, min_lat, max_lat, min_lon, max_lon, start_utc, end_utc, band, mode, urgency, trip_id)
+    items = _fetch_export_rows(q, min_lat, max_lat, min_lon, max_lon, start_utc, end_utc, band, mode, urgency, trip_id, starred)
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<gpx version="1.1" creator="Airwave Log" xmlns="http://www.topografix.com/GPX/1/1">',
@@ -511,12 +532,12 @@ def export_gpx(
         if it["lat"] is None or it["lon"] is None:
             continue
         freq_mhz = it["freq_hz"] / 1_000_000.0
-        name = escape(f"{freq_mhz:.3f} MHz {it['channel_label']}")
-        desc = escape(f"[{it['urgency']}] {it['transcript']}")
+        name = _escape_xml(f"{freq_mhz:.3f} MHz {it['channel_label']}")
+        desc = _escape_xml(f"[{it['urgency']}] {it['transcript']}")
         ele = f"<ele>{it['alt_m']:.1f}</ele>" if it["alt_m"] is not None else ""
         lines.append(
             f'  <wpt lat="{it["lat"]:.6f}" lon="{it["lon"]:.6f}">{ele}'
-            f"<time>{escape(it['started_utc'])}</time><name>{name}</name><desc>{desc}</desc></wpt>"
+            f"<time>{_escape_xml(it['started_utc'])}</time><name>{name}</name><desc>{desc}</desc></wpt>"
         )
     lines.append("</gpx>")
     return Response(
@@ -539,8 +560,9 @@ def export_csv(
     mode: str | None = None,
     urgency: str | None = None,
     trip_id: str | None = None,
+    starred: bool | None = None,
 ) -> StreamingResponse:
-    items = _fetch_export_rows(q, min_lat, max_lat, min_lon, max_lon, start_utc, end_utc, band, mode, urgency, trip_id)
+    items = _fetch_export_rows(q, min_lat, max_lat, min_lon, max_lon, start_utc, end_utc, band, mode, urgency, trip_id, starred)
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow([
@@ -549,9 +571,10 @@ def export_csv(
     ])
     for it in items:
         writer.writerow([
-            it["id"], it["started_utc"], it["freq_hz"], it["modulation"], it["channel_label"],
-            it["band"], it["mode"], it["rssi_db"], it["snr_db"], it["lat"], it["lon"],
-            it["alt_m"], it["urgency"], ";".join(it["keywords"]), it["transcript"],
+            it["id"], _csv_cell(it["started_utc"]), it["freq_hz"], _csv_cell(it["modulation"]),
+            _csv_cell(it["channel_label"]), _csv_cell(it["band"]), _csv_cell(it["mode"]),
+            it["rssi_db"], it["snr_db"], it["lat"], it["lon"], it["alt_m"],
+            _csv_cell(it["urgency"]), _csv_cell(";".join(it["keywords"])), _csv_cell(it["transcript"]),
         ])
     buf.seek(0)
     return StreamingResponse(

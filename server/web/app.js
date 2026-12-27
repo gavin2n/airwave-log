@@ -89,7 +89,35 @@
     screenPins: [],
   };
 
+  const ALLOWED_BANDS = new Set(["airband", "marine", "pmr", "cb", "ham", "ism", "other"]);
+  const ALLOWED_URGENCIES = new Set(["normal", "watch", "emergency"]);
+  const ENTITY_LABELS = { callsigns: "callsign", vessels: "vessel", mmsi: "mmsi", freqs: "freq" };
+  let liveEventSource = null;
+  let sseRefreshTimer = null;
+
   const el = (id) => document.getElementById(id);
+
+  function bandBadgeClass(band) {
+    const k = String(band || "other").toLowerCase();
+    return `badge-${ALLOWED_BANDS.has(k) ? k : "other"}`;
+  }
+
+  function urgencyBadgeClass(urg) {
+    const k = String(urg || "normal").toLowerCase();
+    return `badge-${ALLOWED_URGENCIES.has(k) ? k : "normal"}`;
+  }
+
+  function stopAudio() {
+    const audioEl = el("audio-el");
+    if (!audioEl) return;
+    audioEl.pause();
+    audioEl.removeAttribute("src");
+    audioEl.load();
+    const btn = el("audio-play-btn");
+    if (btn) btn.textContent = "Play";
+    const timeEl = el("audio-time");
+    if (timeEl) timeEl.textContent = "0:00";
+  }
 
   function fmtFreq(freqHz) {
     return `${(freqHz / 1_000_000).toFixed(3)} MHz`;
@@ -98,6 +126,7 @@
   function fmtTimeShort(iso) {
     if (!iso) return "—";
     const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
     return d.toISOString().replace("T", " ").slice(5, 19) + "Z";
   }
 
@@ -113,7 +142,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function highlightKeywords(text, keywords) {
@@ -198,8 +228,14 @@
       el("sync-status").classList.remove("offline");
       el("sync-label").textContent = `${data.counts.transmissions} logs · ${data.capabilities.fts5 ? "FTS5" : "SQL"}`;
     } catch {
-      el("sync-status").classList.add("offline");
-      el("sync-label").textContent = "Offline";
+      try {
+        await fetchJson("/api/v1/health");
+        el("sync-status").classList.remove("offline");
+        el("sync-label").textContent = "Online · Auth";
+      } catch {
+        el("sync-status").classList.add("offline");
+        el("sync-label").textContent = "Offline";
+      }
     }
   }
 
@@ -333,8 +369,8 @@
       btn.className = `tx-card${isGrouped ? " grouped" : ""}${tx.id === state.selectedTxId ? " selected" : ""}`;
       btn.setAttribute("role", "listitem");
 
-      const bandCls = `badge-${(tx.band || "other").toLowerCase()}`;
-      const urgCls = `badge-${(tx.urgency || "normal").toLowerCase()}`;
+      const bandCls = bandBadgeClass(tx.band);
+      const urgCls = urgencyBadgeClass(tx.urgency);
       const coordStr = tx.lat != null && tx.lon != null ? `${tx.lat.toFixed(3)}, ${tx.lon.toFixed(3)}` : "No GPS";
       const starMark = tx.starred ? "★ " : "";
 
@@ -385,11 +421,11 @@
 
     const bandEl = el("insp-band");
     bandEl.textContent = detail.band;
-    bandEl.className = `badge badge-${(detail.band || "other").toLowerCase()}`;
+    bandEl.className = `badge ${bandBadgeClass(detail.band)}`;
 
     const urgEl = el("insp-urgency");
     urgEl.textContent = detail.urgency;
-    urgEl.className = `badge badge-${(detail.urgency || "normal").toLowerCase()}`;
+    urgEl.className = `badge ${urgencyBadgeClass(detail.urgency)}`;
 
     el("insp-meta").textContent =
       `${fmtTimeShort(detail.started_utc)} · ${detail.modulation} · RSSI ${detail.rssi_db ?? "—"} dB · ` +
@@ -402,10 +438,11 @@
     const tagsEl = el("insp-tags");
     tagsEl.innerHTML = "";
     Object.entries(detail.entities || {}).forEach(([k, vals]) => {
-      vals.forEach((v) => {
+      const label = ENTITY_LABELS[k] || k;
+      (Array.isArray(vals) ? vals : []).forEach((v) => {
         const span = document.createElement("span");
         span.className = "badge";
-        span.textContent = `${k.slice(0, -1) || k}: ${v}`;
+        span.textContent = `${label}: ${v}`;
         tagsEl.appendChild(span);
       });
     });
@@ -421,6 +458,8 @@
       el("audio-play-btn").textContent = "Play";
       el("audio-time").textContent = "0:00";
       renderWaveform(detail.id);
+    } else {
+      stopAudio();
     }
 
     // Correlated telemetry
@@ -914,6 +953,7 @@
       const id = state.selectedTxDetail.id;
       const res = await fetch(`/api/v1/transmissions/${id}`, { method: "DELETE" });
       if (res.ok) {
+        stopAudio();
         el("inspector").classList.add("hidden");
         state.selectedTxId = null;
         state.selectedTxDetail = null;
@@ -945,6 +985,7 @@
         e.preventDefault();
         el("search-input").focus();
       } else if (e.key === "Escape") {
+        stopAudio();
         el("digest-modal").classList.add("hidden");
         el("rigs-modal").classList.add("hidden");
         el("inspector").classList.add("hidden");
@@ -968,14 +1009,27 @@
 
     // Audio player
     const audioEl = el("audio-el");
-    el("audio-play-btn").addEventListener("click", () => {
+    el("audio-play-btn").addEventListener("click", async () => {
       if (audioEl.paused) {
-        audioEl.play().catch(() => {});
-        el("audio-play-btn").textContent = "Pause";
+        try {
+          await audioEl.play();
+          el("audio-play-btn").textContent = "Pause";
+        } catch {
+          el("audio-play-btn").textContent = "Play";
+        }
       } else {
         audioEl.pause();
         el("audio-play-btn").textContent = "Play";
       }
+    });
+    audioEl.addEventListener("play", () => {
+      el("audio-play-btn").textContent = "Pause";
+    });
+    audioEl.addEventListener("pause", () => {
+      el("audio-play-btn").textContent = "Play";
+    });
+    audioEl.addEventListener("error", () => {
+      el("audio-play-btn").textContent = "Play";
     });
     audioEl.addEventListener("timeupdate", () => {
       el("audio-time").textContent = fmtDuration(audioEl.currentTime);
@@ -1030,7 +1084,7 @@
           tip.style.left = `${Math.min(rect.width - 230, x + 12)}px`;
           tip.style.top = `${Math.max(8, y - 12)}px`;
           if (hit.kind === "tx") {
-            tip.innerHTML = `<strong>${fmtFreq(hit.item.freq_hz)}</strong> · ${escapeHtml(hit.item.channel_label)}<br>${escapeHtml(hit.item.transcript.slice(0, 90))}`;
+            tip.innerHTML = `<strong>${fmtFreq(hit.item.freq_hz)}</strong> · ${escapeHtml(hit.item.channel_label)}<br>${escapeHtml((hit.item.transcript || "").slice(0, 90))}`;
           } else {
             tip.innerHTML = `<strong>${escapeHtml(hit.item.source)}</strong> · ${escapeHtml(hit.item.callsign_or_name || hit.item.target_id)}`;
           }
@@ -1132,21 +1186,66 @@ python3 tools/sdr_simulator.py --server ${escapeHtml(serverOrigin)} --route moro
 
   function connectLiveEvents() {
     if (typeof EventSource === "undefined") return;
+    if (liveEventSource) {
+      liveEventSource.close();
+      liveEventSource = null;
+    }
     const es = new EventSource("/api/v1/events");
-    const refresh = () => {
+    liveEventSource = es;
+
+    const runRefresh = () => {
       flashSyncPill();
       loadSyncStatus();
-      loadTrips();
+      loadTrips().catch(() => {});
       loadData(true);
     };
-    es.addEventListener("sync_batch", refresh);
-    es.addEventListener("audio_uploaded", refresh);
-    es.addEventListener("transmission_updated", refresh);
-    es.addEventListener("transmission_deleted", refresh);
+    const scheduleRefresh = () => {
+      if (sseRefreshTimer) clearTimeout(sseRefreshTimer);
+      sseRefreshTimer = setTimeout(() => {
+        sseRefreshTimer = null;
+        runRefresh();
+      }, 150);
+    };
+
+    es.addEventListener("sync_batch", scheduleRefresh);
+    es.addEventListener("audio_uploaded", scheduleRefresh);
+    es.addEventListener("transmission_updated", scheduleRefresh);
+    es.addEventListener("transmission_deleted", (ev) => {
+      if (sseRefreshTimer) {
+        clearTimeout(sseRefreshTimer);
+        sseRefreshTimer = null;
+      }
+      try {
+        const payload = JSON.parse(ev.data || "{}");
+        if (payload.tx_id === state.selectedTxId) {
+          stopAudio();
+          el("inspector").classList.add("hidden");
+          state.selectedTxId = null;
+          state.selectedTxDetail = null;
+        }
+      } catch {
+        // Ignore malformed SSE payload and still refresh.
+      }
+      runRefresh();
+    });
     es.onerror = () => {
-      // EventSource reconnects automatically.
+      if (es.readyState === EventSource.CLOSED) {
+        el("sync-status").classList.add("offline");
+        el("sync-label").textContent = "Offline";
+      }
     };
   }
+
+  window.addEventListener("pagehide", () => {
+    if (sseRefreshTimer) {
+      clearTimeout(sseRefreshTimer);
+      sseRefreshTimer = null;
+    }
+    if (liveEventSource) {
+      liveEventSource.close();
+      liveEventSource = null;
+    }
+  });
 
   function updateCoordsBadge() {
     el("map-coords").textContent =
@@ -1157,7 +1256,11 @@ python3 tools/sdr_simulator.py --server ${escapeHtml(serverOrigin)} --route moro
     wireEvents();
     updateCoordsBadge();
     await loadSyncStatus();
-    await loadTrips();
+    try {
+      await loadTrips();
+    } catch {
+      // Keep UI functional even if /trips temporarily fails.
+    }
     await loadData(true);
     connectLiveEvents();
   }

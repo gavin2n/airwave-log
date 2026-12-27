@@ -98,15 +98,27 @@ internal static class SidecarParsers
 {
     private static string IsoNow() => Analyzer.FormatUtc();
 
+    private static string GetStr(JsonElement obj, string prop) =>
+        obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.String
+            ? (el.GetString() ?? "")
+            : "";
+
+    internal static string CsvCell(string? raw)
+    {
+        var s = (raw ?? "").Replace('\r', ' ').Replace('\n', ' ');
+        if (s.Length > 0 && (s[0] is '=' or '+' or '-' or '@' or '\t'))
+            s = "'" + s;
+        return "\"" + s.Replace("\"", "\"\"") + "\"";
+    }
+
     public static TelemetryPayload? ParseRtl433(JsonElement el, string? tripId = null)
     {
         if (el.ValueKind != JsonValueKind.Object) return null;
-        if (!el.TryGetProperty("model", out var modelEl) || modelEl.ValueKind != JsonValueKind.String) return null;
-        var model = modelEl.GetString()?.Trim() ?? "";
+        var model = GetStr(el, "model").Trim();
         if (string.IsNullOrEmpty(model)) return null;
 
         var id = el.TryGetProperty("id", out var idEl) ? idEl.ToString() : "unknown";
-        var typ = el.TryGetProperty("type", out var typEl) ? (typEl.GetString() ?? "").ToUpperInvariant() : "";
+        var typ = GetStr(el, "type").ToUpperInvariant();
         var category = (typ == "TPMS" || model.Contains("TPMS", StringComparison.OrdinalIgnoreCase) || el.TryGetProperty("pressure_kPa", out _) || el.TryGetProperty("pressure_PSI", out _))
             ? "TPMS"
             : (model.Contains("meter", StringComparison.OrdinalIgnoreCase) || el.TryGetProperty("consumption", out _)) ? "METER"
@@ -114,11 +126,11 @@ internal static class SidecarParsers
             : "ISM";
 
         var observed = IsoNow();
-        if (el.TryGetProperty("time", out var timeEl) && timeEl.ValueKind == JsonValueKind.String)
+        var rawTime = GetStr(el, "time").Trim().Replace(' ', 'T');
+        if (rawTime.Length >= 10)
         {
-            var raw = (timeEl.GetString() ?? "").Trim().Replace(' ', 'T');
-            if (raw.Length >= 10)
-                observed = raw.EndsWith('Z') || raw.Contains('+') ? raw : raw + "Z";
+            var hasTz = rawTime.EndsWith('Z') || (rawTime.Length > 10 && rawTime[10..].IndexOfAny(['+', '-']) >= 0);
+            observed = hasTz ? rawTime : rawTime + "Z";
         }
 
         var uuid = $"rtl433-{category.ToLowerInvariant()}-{model}-{id}-{observed}".Replace(' ', '_').Replace(':', '-');
@@ -143,31 +155,32 @@ internal static class SidecarParsers
             proto = "VDL2";
             if (vdl2.TryGetProperty("avlc", out var avlc) && avlc.ValueKind == JsonValueKind.Object)
             {
-                if (avlc.TryGetProperty("src", out var src) && src.TryGetProperty("addr", out var addr))
-                    icao = (addr.GetString() ?? "").ToUpperInvariant();
+                if (avlc.TryGetProperty("src", out var src) && src.ValueKind == JsonValueKind.Object)
+                    icao = GetStr(src, "addr").ToUpperInvariant();
                 if (avlc.TryGetProperty("acars", out var ac) && ac.ValueKind == JsonValueKind.Object)
                 {
-                    tail = (ac.TryGetProperty("reg", out var r) ? r.GetString() ?? "" : "").Trim().TrimStart('.');
-                    flight = (ac.TryGetProperty("flight", out var f) ? f.GetString() ?? "" : "").Trim();
-                    label = (ac.TryGetProperty("label", out var l) ? l.GetString() ?? "" : "").Trim();
-                    text = (ac.TryGetProperty("msg_text", out var t) ? t.GetString() ?? "" : "").Trim();
+                    tail = GetStr(ac, "reg").Trim().TrimStart('.');
+                    flight = GetStr(ac, "flight").Trim();
+                    label = GetStr(ac, "label").Trim();
+                    text = GetStr(ac, "msg_text").Trim();
                 }
             }
         }
         else
         {
-            tail = (el.TryGetProperty("tail", out var r) ? r.GetString() ?? "" : "").Trim().TrimStart('.');
-            flight = (el.TryGetProperty("flight", out var f) ? f.GetString() ?? "" : "").Trim();
-            icao = (el.TryGetProperty("icao", out var i) ? i.GetString() ?? "" : "").ToUpperInvariant();
-            label = (el.TryGetProperty("label", out var l) ? l.GetString() ?? "" : "").Trim();
-            text = (el.TryGetProperty("text", out var t) ? t.GetString() ?? "" : "").Trim();
+            tail = GetStr(el, "tail").Trim().TrimStart('.');
+            flight = GetStr(el, "flight").Trim();
+            icao = GetStr(el, "icao").ToUpperInvariant();
+            label = GetStr(el, "label").Trim();
+            text = GetStr(el, "text").Trim();
         }
         if (string.IsNullOrEmpty(tail) && string.IsNullOrEmpty(flight) && string.IsNullOrEmpty(icao) && string.IsNullOrEmpty(text))
             return null;
 
         var observed = IsoNow();
         var target = !string.IsNullOrEmpty(icao) ? icao : (!string.IsNullOrEmpty(tail) ? tail : flight);
-        var hash = Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(Encoding.UTF8.GetBytes($"{target}:{label}:{text}"))).ToLowerInvariant()[..10];
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            Encoding.UTF8.GetBytes($"{observed}:{target}:{label}:{text}"))).ToLowerInvariant()[..16];
         return new TelemetryPayload
         {
             ClientUuid = $"{proto.ToLowerInvariant()}-{target}-{hash}".Replace(' ', '_'),
@@ -180,24 +193,41 @@ internal static class SidecarParsers
         };
     }
 
+    private static bool VerifyNmeaChecksum(string trimmed)
+    {
+        var starIdx = trimmed.LastIndexOf('*');
+        if (starIdx < 0) return true;
+        if (starIdx + 3 > trimmed.Length || (trimmed[0] != '!' && trimmed[0] != '$')) return false;
+        var expectedHex = trimmed.AsSpan(starIdx + 1, 2);
+        if (!byte.TryParse(expectedHex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var expected))
+            return false;
+        byte x = 0;
+        for (var i = 1; i < starIdx; i++) x ^= (byte)trimmed[i];
+        return x == expected;
+    }
+
     public static TelemetryPayload? ParseAisNmea(string sentence, string? tripId = null, string? observedUtc = null)
     {
         if (string.IsNullOrWhiteSpace(sentence)) return null;
-        var clean = sentence.Trim().Split('*')[0];
+        var trimmed = sentence.Trim();
+        if (!VerifyNmeaChecksum(trimmed)) return null;
+        var clean = trimmed.Split('*')[0];
         var parts = clean.Split(',');
         if (parts.Length < 7 || (!parts[0].EndsWith("AIVDM", StringComparison.Ordinal) && !parts[0].EndsWith("AIVDO", StringComparison.Ordinal)))
             return null;
         var payload = parts[5];
-        var fill = int.TryParse(parts[6], out var fb) ? fb : 0;
+        if (!int.TryParse(parts[6], out var fill) || fill < 0 || fill > 5) return null;
         var bits = new List<int>(payload.Length * 6);
         foreach (var ch in payload)
         {
-            var v = ch - 48;
-            if (v > 40) v -= 8;
-            v &= 0x3F;
+            int v;
+            if (ch is >= '0' and <= 'W') v = ch - 48;
+            else if (ch is >= '`' and <= 'w') v = ch - 56;
+            else return null;
             for (var s = 5; s >= 0; s--) bits.Add((v >> s) & 1);
         }
-        if (fill > 0 && fill < bits.Count) bits.RemoveRange(bits.Count - fill, fill);
+        if (fill >= bits.Count) return null;
+        if (fill > 0) bits.RemoveRange(bits.Count - fill, fill);
         if (bits.Count < 168) return null;
 
         int U(int start, int len)
@@ -244,8 +274,13 @@ internal static class SidecarParsers
         }
         else return null;
 
+        if ((lat.HasValue && (lat.Value < -90.0 || lat.Value > 90.0)) ||
+            (lon.HasValue && (lon.Value < -180.0 || lon.Value > 180.0)))
+            return null;
+
         var obs = string.IsNullOrWhiteSpace(observedUtc) ? IsoNow() : observedUtc!;
-        var hash = Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(Encoding.UTF8.GetBytes($"{mmsi}:{obs}:{lat}:{lon}"))).ToLowerInvariant()[..8];
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            Encoding.UTF8.GetBytes($"{mmsi}:{obs}:{lat}:{lon}"))).ToLowerInvariant()[..16];
         return new TelemetryPayload
         {
             ClientUuid = $"ais-{mmsi}-{hash}",
@@ -273,17 +308,17 @@ internal static class SidecarParsers
             var mode = p.Modulation == "AM" ? "AM" : (p.BandwidthHz <= 12500 ? "NFM" : "FM");
             var tone = p.CtcssHz.HasValue ? "Tone" : "";
             var rTone = p.CtcssHz.HasValue ? p.CtcssHz.Value.ToString("F1", CultureInfo.InvariantCulture) : "88.5";
-            var name = p.Label.Replace(",", " ");
-            var comment = $"{p.Band} [{string.Join("/", p.Regions)}]".Replace(",", " ");
-            sb.AppendLine($"{loc++},{name},{p.FreqHz / 1_000_000.0:F5},,0.000000,{tone},{rTone},88.5,023,NN,{mode},6.25,,{comment}");
+            var name = CsvCell(p.Label);
+            var comment = CsvCell($"{p.Band} [{string.Join("/", p.Regions)}]");
+            sb.AppendLine($"{loc++},{name},{p.FreqHz / 1_000_000.0:F6},,0.000000,{tone},{rTone},{rTone},023,NN,{mode},6.25,,{comment}");
         }
         return sb.ToString();
     }
 
     public static CampDiffResponse ComputeCampDiff(CampDiffRequest req)
     {
-        var baseSet = new HashSet<string>(req.BaselineIds.Where(s => !string.IsNullOrWhiteSpace(s)), StringComparer.OrdinalIgnoreCase);
-        var currSet = new HashSet<string>(req.CurrentIds.Where(s => !string.IsNullOrWhiteSpace(s)), StringComparer.OrdinalIgnoreCase);
+        var baseSet = new HashSet<string>((req.BaselineIds ?? []).Where(s => !string.IsNullOrWhiteSpace(s)), StringComparer.OrdinalIgnoreCase);
+        var currSet = new HashSet<string>((req.CurrentIds ?? []).Where(s => !string.IsNullOrWhiteSpace(s)), StringComparer.OrdinalIgnoreCase);
         return new CampDiffResponse
         {
             NewTargets = currSet.Except(baseSet, StringComparer.OrdinalIgnoreCase).OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToList(),

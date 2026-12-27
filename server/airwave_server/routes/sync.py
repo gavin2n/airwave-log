@@ -16,8 +16,9 @@ from airwave_server.indexer import TranscriptionWorker, analyze_transmission, as
 
 router = APIRouter(prefix="/api/v1/sync", tags=["sync"])
 _worker = TranscriptionWorker()
-_SAFE_UUID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
+_SAFE_UUID_RE = re.compile(r"\A[A-Za-z0-9_-]{4,128}\Z")
 _ALLOWED_EXTS = {".opus", ".ogg", ".wav", ".flac", ".m4a"}
+_MAX_AUDIO_BYTES = 25 * 1024 * 1024
 
 
 class DevicePayload(BaseModel):
@@ -182,7 +183,7 @@ def sync_batch(payload: SyncBatchRequest, _: None = Depends(require_sync_auth)) 
                     mode = excluded.mode,
                     region = excluded.region,
                     ended_utc = COALESCE(excluded.ended_utc, trips.ended_utc),
-                    notes = excluded.notes
+                    notes = CASE WHEN excluded.notes <> '' THEN excluded.notes ELSE trips.notes END
                 """,
                 (
                     payload.trip.id,
@@ -392,7 +393,12 @@ async def upload_audio(
     if not _SAFE_UUID_RE.match(client_uuid):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid client_uuid format")
 
-    content = await file.read()
+    content = await file.read(_MAX_AUDIO_BYTES + 1)
+    if len(content) > _MAX_AUDIO_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Audio file exceeds 25 MB limit",
+        )
     digest = hashlib.sha256(content).hexdigest()
     if x_content_sha256 and x_content_sha256.strip().lower() != digest.lower():
         raise HTTPException(
@@ -410,9 +416,11 @@ async def upload_audio(
     if dest.parent != audio_dir:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsafe filename path")
 
+    path_col = "raw_audio_path" if variant == "raw" else "denoised_audio_path"
+    sha_col = "raw_audio_sha256" if variant == "raw" else "denoised_audio_sha256"
     with get_conn() as conn:
         tx = conn.execute(
-            "SELECT id FROM transmissions WHERE client_uuid = ?",
+            f"SELECT id, {path_col} FROM transmissions WHERE client_uuid = ?",
             (client_uuid,),
         ).fetchone()
         if not tx:
@@ -420,15 +428,36 @@ async def upload_audio(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Transmission not found; sync metadata batch first",
             )
-        dest.write_bytes(content)
-
-        path_col = "raw_audio_path" if variant == "raw" else "denoised_audio_path"
-        sha_col = "raw_audio_sha256" if variant == "raw" else "denoised_audio_sha256"
-        conn.execute(
-            f"UPDATE transmissions SET {path_col} = ?, {sha_col} = ?, updated_utc = ? WHERE id = ?",
-            (filename, digest, format_utc(), tx["id"]),
-        )
         tx_id = tx["id"]
+        old_rel = tx[path_col]
+
+    import os
+    import uuid as _uuid
+
+    tmp_path = audio_dir / f".{filename}.{_uuid.uuid4().hex}.tmp"
+    try:
+        tmp_path.write_bytes(content)
+        os.replace(tmp_path, dest)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    with get_conn() as conn:
+        cur = conn.execute(
+            f"UPDATE transmissions SET {path_col} = ?, {sha_col} = ?, updated_utc = ? WHERE id = ?",
+            (filename, digest, format_utc(), tx_id),
+        )
+        if cur.rowcount == 0:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Transmission not found; sync metadata batch first",
+            )
+
+    if old_rel and old_rel != filename:
+        old_path = (audio_dir / old_rel).resolve()
+        if old_path.parent == audio_dir:
+            old_path.unlink(missing_ok=True)
 
     broker.publish(
         "audio_uploaded",

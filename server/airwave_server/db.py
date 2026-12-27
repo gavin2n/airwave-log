@@ -182,16 +182,15 @@ CREATE INDEX IF NOT EXISTS idx_track_trip_obs ON track_points(trip_id, observed_
 def connect_db() -> sqlite3.Connection:
     conn = sqlite3.connect(str(get_db_path()), check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000;")
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
-    conn.execute("PRAGMA busy_timeout=5000;")
     return conn
 
 
 def init_db() -> None:
-    with connect_db() as conn:
+    with get_conn() as conn:
         conn.executescript(SCHEMA_SQL)
-        conn.commit()
 
 
 @contextmanager

@@ -13,8 +13,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import urllib.parse
 import urllib.request
+
+
+def _validate_http_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"--server must be an absolute http:// or https:// URL: {url!r}")
+    return url.strip().rstrip("/")
 
 
 def post_json(url: str, payload: object, token: str = "") -> None:
@@ -35,12 +44,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Airwave Log Sidecar JSON/NMEA Ingest Bridge")
     parser.add_argument("--mode", choices=("rtl433", "ais", "acars"), required=True)
     parser.add_argument("--server", default="http://127.0.0.1:8765")
-    parser.add_argument("--token", default="")
+    parser.add_argument("--token", default=os.environ.get("AIRWAVE_API_TOKEN", ""))
     parser.add_argument("--trip-id", default="")
     args = parser.parse_args()
 
-    base = args.server.rstrip("/")
-    qs = f"?trip_id={args.trip_id}" if args.trip_id else ""
+    base = _validate_http_url(args.server)
+    qs = f"?{urllib.parse.urlencode({'trip_id': args.trip_id})}" if args.trip_id else ""
     forwarded = 0
 
     for raw in sys.stdin:
@@ -49,9 +58,15 @@ def main() -> int:
             continue
         try:
             if args.mode == "rtl433":
-                post_json(f"{base}/api/v1/ingest/rtl433{qs}", json.loads(line), args.token)
+                obj = json.loads(line)
+                if not isinstance(obj, (dict, list)):
+                    raise ValueError("Expected JSON object or array")
+                post_json(f"{base}/api/v1/ingest/rtl433{qs}", obj, args.token)
             elif args.mode == "acars":
-                post_json(f"{base}/api/v1/ingest/acars{qs}", json.loads(line), args.token)
+                obj = json.loads(line)
+                if not isinstance(obj, (dict, list)):
+                    raise ValueError("Expected JSON object or array")
+                post_json(f"{base}/api/v1/ingest/acars{qs}", obj, args.token)
             elif args.mode == "ais":
                 if not line.startswith("!"):
                     continue

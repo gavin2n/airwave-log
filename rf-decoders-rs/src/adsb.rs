@@ -25,8 +25,9 @@ pub fn crc24(msg: &[u8]) -> u32 {
                 rem ^= POLY;
             }
         }
+        rem &= 0x00FF_FFFF;
     }
-    rem & 0x00FF_FFFF
+    rem
 }
 
 pub fn verify_crc24(frame: &[u8; 14]) -> bool {
@@ -76,7 +77,13 @@ fn decode_cpr_local(lat_cpr: u32, lon_cpr: u32, odd: bool, ref_lat: f64, ref_lon
     let dlon = 360.0 / ni;
     let xz = (lon_cpr as f64) / 131072.0;
     let m = (ref_lon / dlon).floor() + (0.5 + cpr_mod(ref_lon, dlon) / dlon - xz).floor();
-    let lon = dlon * (m + xz);
+    let mut lon = dlon * (m + xz);
+    while lon > 180.0 {
+        lon -= 360.0;
+    }
+    while lon < -180.0 {
+        lon += 360.0;
+    }
     (lat, lon)
 }
 

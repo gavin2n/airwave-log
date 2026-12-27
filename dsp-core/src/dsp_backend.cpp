@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #ifdef AIRWAVE_HAS_LIQUID_DSP
 #include <liquid/liquid.h>
@@ -83,6 +84,10 @@ public:
         if (freq_dem_) freqdem_destroy(freq_dem_);
         if (amp_dem_) ampmodem_destroy(amp_dem_);
     }
+    LiquidDspDemodAdapter(const LiquidDspDemodAdapter&) = delete;
+    LiquidDspDemodAdapter& operator=(const LiquidDspDemodAdapter&) = delete;
+    LiquidDspDemodAdapter(LiquidDspDemodAdapter&&) = delete;
+    LiquidDspDemodAdapter& operator=(LiquidDspDemodAdapter&&) = delete;
 
     std::string_view backend_name() const override { return "liquid-dsp"; }
     uint64_t target_freq_hz() const override { return target_freq_hz_; }
@@ -188,7 +193,7 @@ public:
             AdsbMessage m;
             m.icao = raw[i].icao;
             m.type_code = raw[i].type_code;
-            m.callsign = raw[i].callsign;
+            m.callsign.assign(raw[i].callsign, strnlen(raw[i].callsign, sizeof(raw[i].callsign)));
             if (raw[i].has_altitude) m.altitude_ft = raw[i].altitude_ft;
             if (raw[i].has_position) {
                 m.lat = raw[i].lat;

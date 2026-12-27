@@ -3,6 +3,7 @@
 #include <complex>
 #include <cstdint>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -91,6 +92,10 @@ class RtlTcpSource final : public IqSource {
 public:
     RtlTcpSource(std::string host, uint16_t port = 1234);
     ~RtlTcpSource() override;
+    RtlTcpSource(const RtlTcpSource&) = delete;
+    RtlTcpSource& operator=(const RtlTcpSource&) = delete;
+    RtlTcpSource(RtlTcpSource&&) = delete;
+    RtlTcpSource& operator=(RtlTcpSource&&) = delete;
 
     bool open() override;
     void close() override;
@@ -111,6 +116,8 @@ private:
 
     std::string host_;
     uint16_t port_;
+    mutable std::mutex fd_mu_;
+    std::mutex send_mu_;
     int sock_fd_ = -1;
     RtlTcpHeader header_{};
     uint64_t center_freq_hz_ = 100000000;

@@ -20,24 +20,35 @@ data class DongleAssignment(
  * so clone dongles sharing serial "00000001" still receive stable role + PPM bindings.
  */
 class DualDongleManager(context: Context) {
-    private val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
+    private val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager
     private val active = mutableMapOf<String, DongleAssignment>()
 
-    fun discoverRtlSdrDevices(): List<UsbDevice> =
-        usbManager.deviceList.values.filter { dev ->
+    fun discoverRtlSdrDevices(): List<UsbDevice> {
+        val mgr = usbManager ?: return emptyList()
+        return mgr.deviceList.values.filter { dev ->
             dev.vendorId == RTL_VENDOR_ID && dev.productId in RTL_PRODUCT_IDS
         }.sortedBy { it.deviceName }
+    }
 
+    @Synchronized
     fun openAll(ppmByKey: Map<String, Int> = emptyMap()): List<DongleAssignment> {
+        val mgr = usbManager ?: return emptyList()
         val devices = discoverRtlSdrDevices().take(2)
-        val seenSerials = mutableSetOf<String>()
-
-        devices.forEachIndexed { idx, device ->
-            if (!usbManager.hasPermission(device)) return@forEachIndexed
-            val conn = usbManager.openDevice(device) ?: return@forEachIndexed
+        val serialCounts = mutableMapOf<String, Int>()
+        val deviceSerials = devices.map { device ->
             val serial = runCatching { device.serialNumber }.getOrNull()?.takeIf { it.isNotBlank() }
-            val uniqueSerial = serial?.takeIf { seenSerials.add(it) }
+            if (serial != null) serialCounts[serial] = (serialCounts[serial] ?: 0) + 1
+            device to serial
+        }
+
+        val currentKeys = mutableSetOf<String>()
+        deviceSerials.forEachIndexed { idx, (device, serial) ->
+            if (!mgr.hasPermission(device)) return@forEachIndexed
+            val uniqueSerial = serial?.takeIf { (serialCounts[it] ?: 0) == 1 }
             val identityKey = uniqueSerial ?: "usb:${device.deviceName}"
+            currentKeys.add(identityKey)
+            val conn = mgr.openDevice(device) ?: return@forEachIndexed
+            active.remove(identityKey)?.let { prev -> runCatching { prev.connection.close() } }
             val role = if (idx == 0) TunerRole.VOICE else TunerRole.HUNTER_TELEMETRY
             val ppm = ppmByKey[identityKey] ?: 0
             active[identityKey] = DongleAssignment(
@@ -49,9 +60,15 @@ class DualDongleManager(context: Context) {
                 connection = conn
             )
         }
+
+        val staleKeys = active.keys.filter { it !in currentKeys }
+        staleKeys.forEach { key ->
+            active.remove(key)?.let { prev -> runCatching { prev.connection.close() } }
+        }
         return active.values.toList()
     }
 
+    @Synchronized
     fun closeAll() {
         active.values.forEach { runCatching { it.connection.close() } }
         active.clear()

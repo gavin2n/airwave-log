@@ -16,6 +16,9 @@ interface TransmissionDao {
     @Query("SELECT * FROM transmissions WHERE syncedMetadata = 0 ORDER BY startedUtc ASC LIMIT :limit")
     suspend fun getUnsyncedMetadata(limit: Int = 50): List<TransmissionEntity>
 
+    @Query("SELECT * FROM transmissions WHERE syncedAudio = 0 AND (rawAudioPath IS NOT NULL OR denoisedAudioPath IS NOT NULL) ORDER BY startedUtc ASC LIMIT :limit")
+    suspend fun getUnsyncedAudio(limit: Int = 50): List<TransmissionEntity>
+
     @Query("SELECT * FROM transmissions WHERE clientUuid = :uuid LIMIT 1")
     suspend fun getByUuid(uuid: String): TransmissionEntity?
 
@@ -28,7 +31,7 @@ interface TransmissionDao {
     @Query("UPDATE transmissions SET syncedAudio = 1 WHERE clientUuid = :uuid")
     suspend fun markAudioSynced(uuid: String)
 
-    @Query("SELECT COUNT(*) FROM transmissions WHERE syncedMetadata = 0 OR syncedAudio = 0")
+    @Query("SELECT COUNT(*) FROM transmissions WHERE syncedMetadata = 0 OR (syncedAudio = 0 AND (rawAudioPath IS NOT NULL OR denoisedAudioPath IS NOT NULL))")
     suspend fun countUnsynced(): Int
 
     @Query(
@@ -83,6 +86,9 @@ interface TrackDao {
 
 @Dao
 interface PresetDao {
+    @Query("SELECT COUNT(*) FROM channel_presets")
+    suspend fun count(): Int
+
     @Query("SELECT * FROM channel_presets WHERE lockedOut = 0 ORDER BY freqHz ASC")
     fun observeActive(): Flow<List<ChannelPresetEntity>>
 
@@ -91,6 +97,9 @@ interface PresetDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(presets: List<ChannelPresetEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIgnoreAll(presets: List<ChannelPresetEntity>)
 
     @Query("UPDATE channel_presets SET lockedOut = :locked WHERE id = :id")
     suspend fun setLockout(id: String, locked: Boolean)

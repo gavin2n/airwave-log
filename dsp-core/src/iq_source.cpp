@@ -6,8 +6,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace airwavelog {
@@ -26,6 +29,7 @@ FileIqSource::FileIqSource(std::vector<std::complex<float>> synthetic_samples,
       sample_rate_hz_(sample_rate_hz) {}
 
 bool FileIqSource::open() {
+    close();
     sample_counter_ = 0;
     memory_cursor_ = 0;
     if (use_memory_) {
@@ -68,7 +72,10 @@ bool FileIqSource::set_ppm_offset(int32_t ppm) {
 }
 
 bool FileIqSource::read_block(std::size_t num_samples, IqBlock& out) {
-    if (!opened_ || num_samples == 0) return false;
+    if (!opened_ || num_samples == 0 ||
+        num_samples > std::numeric_limits<std::size_t>::max() / 2) {
+        return false;
+    }
 
     out.center_freq_hz = center_freq_hz_;
     out.sample_rate_hz = sample_rate_hz_;
@@ -177,7 +184,15 @@ bool RtlTcpSource::open() {
     freeaddrinfo(result);
 
     if (fd < 0) return false;
-    sock_fd_ = fd;
+    timeval tv{};
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    {
+        std::lock_guard<std::mutex> lk(fd_mu_);
+        sock_fd_ = fd;
+    }
 
     // Read 12-byte RTL0 dongle info header: 4-byte magic + 2 uint32 big-endian fields.
     uint8_t hdr[12]{};
@@ -197,49 +212,81 @@ bool RtlTcpSource::open() {
 }
 
 void RtlTcpSource::close() {
-    if (sock_fd_ >= 0) {
-        ::close(sock_fd_);
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> lk(fd_mu_);
+        fd = sock_fd_;
         sock_fd_ = -1;
+    }
+    if (fd >= 0) {
+        ::shutdown(fd, SHUT_RDWR);
+        ::close(fd);
     }
 }
 
-bool RtlTcpSource::is_open() const { return sock_fd_ >= 0; }
+bool RtlTcpSource::is_open() const {
+    std::lock_guard<std::mutex> lk(fd_mu_);
+    return sock_fd_ >= 0;
+}
 
 bool RtlTcpSource::send_command(uint8_t cmd, uint32_t param) {
-    if (sock_fd_ < 0) return false;
+    std::lock_guard<std::mutex> slk(send_mu_);
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> lk(fd_mu_);
+        fd = sock_fd_;
+    }
+    if (fd < 0) return false;
     uint8_t pkt[5];
     pkt[0] = cmd;
     const uint32_t be = htonl(param);
     std::memcpy(pkt + 1, &be, 4);
     std::size_t sent = 0;
     while (sent < sizeof(pkt)) {
-        const ssize_t n = ::send(sock_fd_, pkt + sent, sizeof(pkt) - sent, 0);
-        if (n <= 0) return false;
+        const ssize_t n = ::send(fd, pkt + sent, sizeof(pkt) - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         sent += static_cast<std::size_t>(n);
     }
     return true;
 }
 
 bool RtlTcpSource::recv_exact(void* buf, std::size_t bytes) {
-    if (sock_fd_ < 0) return false;
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> lk(fd_mu_);
+        fd = sock_fd_;
+    }
+    if (fd < 0) return false;
     auto* ptr = static_cast<uint8_t*>(buf);
     std::size_t got = 0;
     while (got < bytes) {
-        const ssize_t n = ::recv(sock_fd_, ptr + got, bytes - got, 0);
-        if (n <= 0) return false;
+        const ssize_t n = ::recv(fd, ptr + got, bytes - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         got += static_cast<std::size_t>(n);
     }
     return true;
 }
 
 bool RtlTcpSource::set_center_freq(uint64_t freq_hz) {
+    if (freq_hz > std::numeric_limits<uint32_t>::max()) return false;
+    if (!send_command(0x01, static_cast<uint32_t>(freq_hz))) return false;
     center_freq_hz_ = freq_hz;
-    return send_command(0x01, static_cast<uint32_t>(freq_hz));
+    return true;
 }
 
 bool RtlTcpSource::set_sample_rate(uint32_t rate_hz) {
+    if (rate_hz == 0) return false;
+    if (!send_command(0x02, rate_hz)) return false;
     sample_rate_hz_ = rate_hz;
-    return send_command(0x02, rate_hz);
+    return true;
 }
 
 bool RtlTcpSource::set_gain_mode(bool manual) {
@@ -247,17 +294,21 @@ bool RtlTcpSource::set_gain_mode(bool manual) {
 }
 
 bool RtlTcpSource::set_gain_tenths_db(int32_t gain_tenths_db) {
-    gain_tenths_db_ = gain_tenths_db;
-    if (gain_tenths_db <= 0) {
-        return set_gain_mode(false);
+    if (gain_tenths_db < 0) {
+        if (!set_gain_mode(false)) return false;
+        gain_tenths_db_ = gain_tenths_db;
+        return true;
     }
     if (!set_gain_mode(true)) return false;
-    return send_command(0x04, static_cast<uint32_t>(gain_tenths_db));
+    if (!send_command(0x04, static_cast<uint32_t>(gain_tenths_db))) return false;
+    gain_tenths_db_ = gain_tenths_db;
+    return true;
 }
 
 bool RtlTcpSource::set_ppm_offset(int32_t ppm) {
+    if (!send_command(0x05, static_cast<uint32_t>(ppm))) return false;
     ppm_offset_ = ppm;
-    return send_command(0x05, static_cast<uint32_t>(ppm));
+    return true;
 }
 
 bool RtlTcpSource::set_agc_mode(bool enabled) {
@@ -265,7 +316,10 @@ bool RtlTcpSource::set_agc_mode(bool enabled) {
 }
 
 bool RtlTcpSource::read_block(std::size_t num_samples, IqBlock& out) {
-    if (sock_fd_ < 0 || num_samples == 0) return false;
+    if (!is_open() || num_samples == 0 ||
+        num_samples > std::numeric_limits<std::size_t>::max() / 2) {
+        return false;
+    }
     raw_buf_.resize(num_samples * 2);
     if (!recv_exact(raw_buf_.data(), raw_buf_.size())) return false;
 

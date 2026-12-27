@@ -9,16 +9,19 @@ import android.media.AudioTrack
  * with speech usage attributes so Android Auto/car stereos duck music cleanly.
  */
 class LiveAudioPlayer(private val sampleRateHz: Int = 16_000) {
-    private var track: AudioTrack? = null
+    @Volatile private var track: AudioTrack? = null
     @Volatile var muted: Boolean = true
 
+    @Synchronized
     fun start() {
         if (track != null) return
-        val minBuf = AudioTrack.getMinBufferSize(
+        val reportedMin = AudioTrack.getMinBufferSize(
             sampleRateHz,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(sampleRateHz / 2)
+        )
+        if (reportedMin <= 0) return
+        val minBuf = reportedMin.coerceAtLeast(sampleRateHz / 2)
 
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
@@ -30,15 +33,25 @@ class LiveAudioPlayer(private val sampleRateHz: Int = 16_000) {
             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
             .build()
 
-        track = AudioTrack.Builder()
-            .setAudioAttributes(attrs)
-            .setAudioFormat(format)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(minBuf)
-            .build()
-            .apply { play() }
+        val created = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setBufferSizeInBytes(minBuf)
+                .build()
+        }.getOrNull() ?: return
+
+        if (created.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { created.release() }
+            return
+        }
+        runCatching { created.play() }
+            .onSuccess { track = created }
+            .onFailure { runCatching { created.release() } }
     }
 
+    @Synchronized
     fun writeFloatPcm(samples: FloatArray) {
         if (muted || samples.isEmpty()) return
         val t = track ?: return
@@ -48,6 +61,7 @@ class LiveAudioPlayer(private val sampleRateHz: Int = 16_000) {
         runCatching { t.write(pcm16, 0, pcm16.size) }
     }
 
+    @Synchronized
     fun stop() {
         track?.let {
             runCatching {

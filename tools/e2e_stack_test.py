@@ -331,53 +331,64 @@ def run_e2e(
         audio_dir = data_dir / "audio"
         wav_path = tmp_dir / "marine16.wav"
 
-        # 1. Start Virtual Dual RTL2832U servers (fast mode on ephemeral ports)
-        s_voice = VirtualRtlDongleServer("e2e-voice", "127.0.0.1", 0, is_hunter_stick=False, fast=True)
-        s_cal = VirtualRtlDongleServer("e2e-cal", "127.0.0.1", 0, is_hunter_stick=True, close_call_period=999.0, fast=True)
-        s_live = VirtualRtlDongleServer("e2e-live", "127.0.0.1", 0, is_hunter_stick=True, close_call_always=True, fast=True)
-        s_voice.start_background()
-        s_cal.start_background()
-        s_live.start_background()
-
-        # 2. Start isolated backend server (Python FastAPI or .NET 10 / Native AOT)
-        server_port = _free_port()
-        base_url = f"http://127.0.0.1:{server_port}"
-        env = os.environ.copy()
-        env["PYTHONPATH"] = str(SERVER_DIR)
-        env["AIRWAVE_DATA_DIR"] = str(data_dir)
-        env["AIRWAVE_WEB_DIR"] = str(SERVER_DIR / "web")
-        env["AIRWAVE_SEED_DEMO"] = "0"
-        env["ASPNETCORE_URLS"] = f"http://127.0.0.1:{server_port}"
-        cot_port = _free_port() if server_backend == "dotnet" else 0
-        if cot_port:
-            env["AIRWAVE_COT_TCP_PORT"] = str(cot_port)
-        env.pop("AIRWAVE_API_TOKEN", None)
-        env.pop("AIRWAVE_WHISPER_URL", None)
-
-        if server_backend == "dotnet":
-            if server_bin:
-                server_cmd = [server_bin]
-            else:
-                dll = REPO_ROOT / "server-dotnet" / "bin" / "Release" / "net10.0" / "airwave-server-dotnet.dll"
-                if not dll.is_file():
-                    raise FileNotFoundError(f"Missing .NET server DLL: {dll}. Run: dotnet build server-dotnet/AirwaveLog.Server.csproj -c Release")
-                server_cmd = ["dotnet", str(dll)]
-        else:
-            server_cmd = [
-                sys.executable, "-m", "uvicorn", "airwave_server.main:app",
-                "--host", "127.0.0.1", "--port", str(server_port), "--log-level", "warning",
-            ]
-
-        server_proc = subprocess.Popen(
-            server_cmd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        sse = SseCollector(f"{base_url}/api/v1/events")
+        server_log_path = tmp_dir / "server.log"
+        s_voice: VirtualRtlDongleServer | None = None
+        s_cal: VirtualRtlDongleServer | None = None
+        s_live: VirtualRtlDongleServer | None = None
+        server_proc: subprocess.Popen[str] | None = None
+        server_log_fh = None
+        sse: SseCollector | None = None
 
         try:
+            # 1. Start Virtual Dual RTL2832U servers (fast mode on ephemeral ports)
+            s_voice = VirtualRtlDongleServer("e2e-voice", "127.0.0.1", 0, is_hunter_stick=False, fast=True)
+            s_cal = VirtualRtlDongleServer("e2e-cal", "127.0.0.1", 0, is_hunter_stick=True, close_call_period=999.0, fast=True)
+            s_live = VirtualRtlDongleServer("e2e-live", "127.0.0.1", 0, is_hunter_stick=True, close_call_always=True, fast=True)
+            s_voice.start_background()
+            s_cal.start_background()
+            s_live.start_background()
+
+            # 2. Start isolated backend server (Python FastAPI or .NET 10 / Native AOT)
+            server_port = _free_port()
+            base_url = f"http://127.0.0.1:{server_port}"
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(SERVER_DIR)
+            env["AIRWAVE_DATA_DIR"] = str(data_dir)
+            env["AIRWAVE_WEB_DIR"] = str(SERVER_DIR / "web")
+            env["AIRWAVE_SEED_DEMO"] = "0"
+            env["ASPNETCORE_URLS"] = f"http://127.0.0.1:{server_port}"
+            cot_port = _free_port() if server_backend == "dotnet" else 0
+            if cot_port:
+                env["AIRWAVE_COT_TCP_PORT"] = str(cot_port)
+            env.pop("AIRWAVE_API_TOKEN", None)
+            env.pop("AIRWAVE_WHISPER_URL", None)
+            env.pop("AIRWAVE_STT_BACKEND", None)
+            env.pop("AIRWAVE_WHISPER_MODEL", None)
+            env.pop("AIRWAVE_PRESETS_PATH", None)
+
+            if server_backend == "dotnet":
+                if server_bin:
+                    server_cmd = [server_bin]
+                else:
+                    dll = REPO_ROOT / "server-dotnet" / "bin" / "Release" / "net10.0" / "airwave-server-dotnet.dll"
+                    if not dll.is_file():
+                        raise FileNotFoundError(f"Missing .NET server DLL: {dll}. Run: dotnet build server-dotnet/AirwaveLog.Server.csproj -c Release")
+                    server_cmd = ["dotnet", str(dll)]
+            else:
+                server_cmd = [
+                    sys.executable, "-m", "uvicorn", "airwave_server.main:app",
+                    "--host", "127.0.0.1", "--port", str(server_port), "--log-level", "warning",
+                ]
+
+            server_log_fh = server_log_path.open("w", encoding="utf-8")
+            server_proc = subprocess.Popen(
+                server_cmd,
+                env=env,
+                stdout=server_log_fh,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            sse = SseCollector(f"{base_url}/api/v1/events")
             _wait_server_ready(base_url)
             sse.start()
             if verbose:
@@ -812,16 +823,31 @@ def run_e2e(
 
             print("PASS: Airwave Log full-stack E2E test succeeded" + (" (with Playwright Chromium UI)" if ran_browser else " (API + DSP only)"))
             return 0
+        except Exception:
+            if server_log_fh is not None:
+                try:
+                    server_log_fh.flush()
+                except Exception:
+                    pass
+            if server_log_path.is_file():
+                tail = server_log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+                if tail:
+                    print("[e2e] server.log tail:\n" + "\n".join(tail), file=sys.stderr)
+            raise
         finally:
-            sse.stop()
-            server_proc.terminate()
-            try:
-                server_proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                server_proc.kill()
-            s_voice.stop()
-            s_cal.stop()
-            s_live.stop()
+            if sse is not None:
+                sse.stop()
+            if server_proc is not None:
+                server_proc.terminate()
+                try:
+                    server_proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    server_proc.kill()
+            if server_log_fh is not None:
+                server_log_fh.close()
+            for srv in (s_voice, s_cal, s_live):
+                if srv is not None:
+                    srv.stop()
 
 
 def main() -> int:

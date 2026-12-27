@@ -344,6 +344,13 @@ void test_ais_6bit_class_a_decoder() {
     CHECK(std::fabs(rep->cog_deg - 215.0) < 0.1, "COG mismatch");
     CHECK(rep->lon.has_value() && std::fabs(*rep->lon - 1.3850) < 0.001, "Lon mismatch");
     CHECK(rep->lat.has_value() && std::fabs(*rep->lat - 51.0920) < 0.001, "Lat mismatch");
+    CHECK(!AisDecoder::decode_6bit_payload(payload, 6).has_value(), "AIS fill_bits > 5 must fail");
+    std::string bad_x = payload;
+    bad_x[4] = 'X';
+    CHECK(!AisDecoder::decode_6bit_payload(bad_x, 0).has_value(), "AIS 'X' armor char must fail");
+    std::string bad_u = payload;
+    bad_u[4] = '_';
+    CHECK(!AisDecoder::decode_6bit_payload(bad_u, 0).has_value(), "AIS '_' armor char must fail");
 }
 
 void test_digital_buzz_classifier() {

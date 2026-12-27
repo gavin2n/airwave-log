@@ -73,13 +73,28 @@ internal static partial class LibSqlite3
     [LibraryImport(Lib)]
     public static partial nint sqlite3_column_text(nint stmt, int col);
 
+    [LibraryImport(Lib)]
+    public static partial int sqlite3_column_bytes(nint stmt, int col);
+
+    [LibraryImport(Lib)]
+    public static partial int sqlite3_get_autocommit(nint db);
+
     public static string PtrToUtf8(nint ptr) => ptr == 0 ? "" : (Marshal.PtrToStringUTF8(ptr) ?? "");
+    public static string PtrToUtf8(nint ptr, int byteLen) =>
+        (ptr == 0 || byteLen <= 0) ? "" : (Marshal.PtrToStringUTF8(ptr, byteLen) ?? "");
 }
 
 internal sealed class SqliteDb : IDisposable
 {
-    public nint Handle { get; private set; }
+    private nint _handle;
+    private bool _disposed;
     private readonly object _gate = new();
+
+    private void ThrowIfDisposed()
+    {
+        if (_disposed || _handle == 0)
+            throw new ObjectDisposedException(nameof(SqliteDb));
+    }
 
     public SqliteDb(string path)
     {
@@ -93,49 +108,91 @@ internal sealed class SqliteDb : IDisposable
             if (h != 0) LibSqlite3.sqlite3_close_v2(h);
             throw new InvalidOperationException($"sqlite3_open_v2 failed ({rc}): {err}");
         }
-        Handle = h;
-        Exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
+        _handle = h;
+        Exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;");
     }
 
     public T WithLock<T>(Func<SqliteDb, T> action)
     {
-        lock (_gate) return action(this);
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            return action(this);
+        }
     }
 
     public void WithLock(Action<SqliteDb> action)
     {
-        lock (_gate) action(this);
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            action(this);
+        }
     }
 
     public void Exec(string sql)
     {
-        var rc = LibSqlite3.sqlite3_exec(Handle, sql, 0, 0, out var errPtr);
-        if (rc != LibSqlite3.SQLITE_OK)
+        ThrowIfDisposed();
+        nint errPtr = 0;
+        try
         {
-            var err = LibSqlite3.PtrToUtf8(errPtr);
+            var rc = LibSqlite3.sqlite3_exec(_handle, sql, 0, 0, out errPtr);
+            if (rc != LibSqlite3.SQLITE_OK)
+            {
+                var err = LibSqlite3.PtrToUtf8(errPtr);
+                throw new InvalidOperationException($"sqlite3_exec failed ({rc}): {err}");
+            }
+        }
+        finally
+        {
             if (errPtr != 0) LibSqlite3.sqlite3_free(errPtr);
-            throw new InvalidOperationException($"sqlite3_exec failed ({rc}): {err}");
         }
     }
 
     public SqliteStmt Prepare(string sql)
     {
-        var rc = LibSqlite3.sqlite3_prepare_v2(Handle, sql, -1, out var stmt, 0);
+        ThrowIfDisposed();
+        var rc = LibSqlite3.sqlite3_prepare_v2(_handle, sql, -1, out var stmt, 0);
         if (rc != LibSqlite3.SQLITE_OK)
             throw new InvalidOperationException($"sqlite3_prepare_v2 failed ({rc}): {LastError()} | SQL: {sql}");
         return new SqliteStmt(this, stmt);
     }
 
-    public int Changes() => LibSqlite3.sqlite3_changes(Handle);
-    public long LastInsertRowId() => LibSqlite3.sqlite3_last_insert_rowid(Handle);
-    public string LastError() => LibSqlite3.PtrToUtf8(LibSqlite3.sqlite3_errmsg(Handle));
+    public int Changes()
+    {
+        ThrowIfDisposed();
+        return LibSqlite3.sqlite3_changes(_handle);
+    }
+
+    public long LastInsertRowId()
+    {
+        ThrowIfDisposed();
+        return LibSqlite3.sqlite3_last_insert_rowid(_handle);
+    }
+
+    public bool IsAutoCommit()
+    {
+        ThrowIfDisposed();
+        return LibSqlite3.sqlite3_get_autocommit(_handle) != 0;
+    }
+
+    public string LastError()
+    {
+        ThrowIfDisposed();
+        return LibSqlite3.PtrToUtf8(LibSqlite3.sqlite3_errmsg(_handle));
+    }
 
     public void Dispose()
     {
-        if (Handle != 0)
+        lock (_gate)
         {
-            LibSqlite3.sqlite3_close_v2(Handle);
-            Handle = 0;
+            if (_disposed) return;
+            _disposed = true;
+            if (_handle != 0)
+            {
+                LibSqlite3.sqlite3_close_v2(_handle);
+                _handle = 0;
+            }
         }
     }
 }
@@ -151,14 +208,20 @@ internal sealed class SqliteStmt : IDisposable
         _stmt = stmt;
     }
 
-    public SqliteStmt BindNull(int idx) { Check(LibSqlite3.sqlite3_bind_null(_stmt, idx)); return this; }
-    public SqliteStmt BindInt(int idx, long val) { Check(LibSqlite3.sqlite3_bind_int64(_stmt, idx, val)); return this; }
+    private void ThrowIfDisposed()
+    {
+        if (_stmt == 0) throw new ObjectDisposedException(nameof(SqliteStmt));
+    }
+
+    public SqliteStmt BindNull(int idx) { ThrowIfDisposed(); Check(LibSqlite3.sqlite3_bind_null(_stmt, idx)); return this; }
+    public SqliteStmt BindInt(int idx, long val) { ThrowIfDisposed(); Check(LibSqlite3.sqlite3_bind_int64(_stmt, idx, val)); return this; }
     public SqliteStmt BindIntNullable(int idx, long? val) => val.HasValue ? BindInt(idx, val.Value) : BindNull(idx);
-    public SqliteStmt BindDouble(int idx, double val) { Check(LibSqlite3.sqlite3_bind_double(_stmt, idx, val)); return this; }
+    public SqliteStmt BindDouble(int idx, double val) { ThrowIfDisposed(); Check(LibSqlite3.sqlite3_bind_double(_stmt, idx, val)); return this; }
     public SqliteStmt BindDoubleNullable(int idx, double? val) => val.HasValue ? BindDouble(idx, val.Value) : BindNull(idx);
 
     public SqliteStmt BindText(int idx, string? val)
     {
+        ThrowIfDisposed();
         if (val is null) return BindNull(idx);
         var byteLen = Encoding.UTF8.GetByteCount(val);
         Check(LibSqlite3.sqlite3_bind_text(_stmt, idx, val, byteLen, LibSqlite3.SQLITE_TRANSIENT));
@@ -167,6 +230,7 @@ internal sealed class SqliteStmt : IDisposable
 
     public bool StepRow()
     {
+        ThrowIfDisposed();
         var rc = LibSqlite3.sqlite3_step(_stmt);
         if (rc == LibSqlite3.SQLITE_ROW) return true;
         if (rc == LibSqlite3.SQLITE_DONE) return false;
@@ -178,12 +242,24 @@ internal sealed class SqliteStmt : IDisposable
         while (StepRow()) { }
     }
 
-    public bool IsNull(int col) => LibSqlite3.sqlite3_column_type(_stmt, col) == LibSqlite3.SQLITE_NULL;
+    public bool IsNull(int col) { ThrowIfDisposed(); return LibSqlite3.sqlite3_column_type(_stmt, col) == LibSqlite3.SQLITE_NULL; }
     public long GetInt(int col) => IsNull(col) ? 0L : LibSqlite3.sqlite3_column_int64(_stmt, col);
     public long? GetIntNullable(int col) => IsNull(col) ? null : LibSqlite3.sqlite3_column_int64(_stmt, col);
     public double? GetDoubleNullable(int col) => IsNull(col) ? null : LibSqlite3.sqlite3_column_double(_stmt, col);
-    public string GetText(int col) => IsNull(col) ? "" : LibSqlite3.PtrToUtf8(LibSqlite3.sqlite3_column_text(_stmt, col));
-    public string? GetTextNullable(int col) => IsNull(col) ? null : LibSqlite3.PtrToUtf8(LibSqlite3.sqlite3_column_text(_stmt, col));
+    public string GetText(int col)
+    {
+        if (IsNull(col)) return "";
+        var ptr = LibSqlite3.sqlite3_column_text(_stmt, col);
+        var len = LibSqlite3.sqlite3_column_bytes(_stmt, col);
+        return LibSqlite3.PtrToUtf8(ptr, len);
+    }
+    public string? GetTextNullable(int col)
+    {
+        if (IsNull(col)) return null;
+        var ptr = LibSqlite3.sqlite3_column_text(_stmt, col);
+        var len = LibSqlite3.sqlite3_column_bytes(_stmt, col);
+        return LibSqlite3.PtrToUtf8(ptr, len);
+    }
 
     private void Check(int rc)
     {

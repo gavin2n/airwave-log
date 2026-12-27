@@ -14,8 +14,10 @@ constexpr char kAdsbCharset[] =
     "#ABCDEFGHIJKLMNOPQRSTUVWXYZ##### ###############0123456789######";
 
 int cpr_nl(double lat) {
+    if (!std::isfinite(lat)) return 1;
     if (lat == 0.0) return 59;
-    if (std::fabs(lat) >= 87.0) return 1;
+    if (std::fabs(lat) > 87.0) return 1;
+    if (std::fabs(std::fabs(lat) - 87.0) < 1e-6) return 2;
     constexpr double kNz = 15.0;
     const double num = 1.0 - std::cos(std::numbers::pi / (2.0 * kNz));
     const double den = std::cos(std::numbers::pi / 180.0 * std::fabs(lat));
@@ -326,19 +328,25 @@ std::optional<AprsPacket> AprsDecoder::decode_ax25_frame(
 
 std::optional<AisReport> AisDecoder::decode_6bit_payload(const std::string& payload,
                                                          int fill_bits) {
-    if (payload.empty()) return std::nullopt;
+    if (payload.empty() || fill_bits < 0 || fill_bits > 5) return std::nullopt;
     std::vector<uint8_t> bits;
     bits.reserve(payload.size() * 6);
 
-    for (char ch : payload) {
-        int val = static_cast<int>(ch) - 48;
-        if (val > 40) val -= 8;
-        if (val < 0 || val > 63) return std::nullopt;
+    for (unsigned char ch : payload) {
+        int val = -1;
+        if (ch >= 48 && ch <= 87) {
+            val = static_cast<int>(ch) - 48;
+        } else if (ch >= 96 && ch <= 119) {
+            val = static_cast<int>(ch) - 56;
+        } else {
+            return std::nullopt;
+        }
         for (int b = 5; b >= 0; --b) {
             bits.push_back(static_cast<uint8_t>((val >> b) & 1));
         }
     }
-    if (fill_bits > 0 && static_cast<std::size_t>(fill_bits) <= bits.size()) {
+    if (static_cast<std::size_t>(fill_bits) >= bits.size()) return std::nullopt;
+    if (fill_bits > 0) {
         bits.resize(bits.size() - static_cast<std::size_t>(fill_bits));
     }
     if (bits.size() < 168) return std::nullopt;

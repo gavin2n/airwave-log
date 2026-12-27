@@ -55,14 +55,34 @@ fn decode_ax25_addr(slice: &[u8]) -> (String, bool) {
     (call, last)
 }
 
-fn parse_ddmm(s: &str, deg_digits: usize, neg_dir: char) -> Option<f64> {
-    if s.len() < deg_digits + 6 {
+fn parse_ddmm(s: &str, deg_digits: usize, pos_dir: char, neg_dir: char) -> Option<f64> {
+    if !s.is_ascii() || s.len() != deg_digits + 6 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[deg_digits + 2] != b'.' {
+        return None;
+    }
+    if !bytes[..deg_digits].iter().all(|b| b.is_ascii_digit())
+        || !bytes[deg_digits..deg_digits + 2].iter().all(|b| b.is_ascii_digit())
+        || !bytes[deg_digits + 3..deg_digits + 5].iter().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let dir = bytes[deg_digits + 5] as char;
+    if dir != pos_dir && dir != neg_dir {
         return None;
     }
     let deg: f64 = s[..deg_digits].parse().ok()?;
-    let min: f64 = s[deg_digits..s.len() - 1].parse().ok()?;
-    let dir = s.chars().last()?;
+    let min: f64 = s[deg_digits..deg_digits + 5].parse().ok()?;
+    if !(0.0..60.0).contains(&min) {
+        return None;
+    }
     let mut val = deg + min / 60.0;
+    let max_abs = if deg_digits == 2 { 90.0 } else { 180.0 };
+    if val > max_abs {
+        return None;
+    }
     if dir == neg_dir {
         val = -val;
     }
@@ -76,30 +96,39 @@ pub fn decode_ax25_frame(frame_with_fcs: &[u8]) -> Option<AprsPacket> {
     let body = &frame_with_fcs[..frame_with_fcs.len() - 2];
     let mut pos = 0;
     let mut addrs = Vec::new();
-    while pos + 7 <= body.len() {
+    let mut saw_last = false;
+    while pos + 7 <= body.len() && addrs.len() < 10 {
         let (addr, last) = decode_ax25_addr(&body[pos..pos + 7]);
         addrs.push(addr);
         pos += 7;
         if last {
+            saw_last = true;
             break;
         }
     }
-    if addrs.len() < 2 || pos + 2 > body.len() {
+    if !saw_last || addrs.len() < 2 || pos + 2 > body.len() {
         return None;
     }
-    // Skip Control (0x03) and PID (0xF0) bytes
-    let info = std::str::from_utf8(&body[pos + 2..]).ok()?;
-    let (lat, lon, comment) = if info.starts_with('!') || info.starts_with('=') {
+    // Require AX.25 UI frame Control (0x03) and No-Layer-3 PID (0xF0)
+    if body[pos] != 0x03 || body[pos + 1] != 0xF0 {
+        return None;
+    }
+    let info = &body[pos + 2..];
+    let (lat, lon, comment) = if matches!(info.first(), Some(b'!') | Some(b'=')) {
         let rest = &info[1..];
-        if rest.len() >= 19 {
-            let lat = parse_ddmm(&rest[..8], 2, 'S');
-            let lon = parse_ddmm(&rest[9..18], 3, 'W');
-            (lat, lon, rest[19..].trim().to_string())
+        if rest.len() >= 19 && rest[..19].is_ascii() {
+            let lat = std::str::from_utf8(&rest[..8])
+                .ok()
+                .and_then(|s| parse_ddmm(s, 2, 'N', 'S'));
+            let lon = std::str::from_utf8(&rest[9..18])
+                .ok()
+                .and_then(|s| parse_ddmm(s, 3, 'E', 'W'));
+            (lat, lon, String::from_utf8_lossy(&rest[19..]).trim().to_string())
         } else {
-            (None, None, rest.trim().to_string())
+            (None, None, String::from_utf8_lossy(rest).trim().to_string())
         }
     } else {
-        (None, None, info.trim().to_string())
+        (None, None, String::from_utf8_lossy(info).trim().to_string())
     };
 
     Some(AprsPacket {

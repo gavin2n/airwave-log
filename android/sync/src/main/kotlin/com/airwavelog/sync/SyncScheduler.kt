@@ -3,6 +3,7 @@ package com.airwavelog.sync
 import android.content.Context
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
@@ -11,6 +12,7 @@ import java.util.concurrent.TimeUnit
 
 object SyncScheduler {
     private const val PERIODIC_NAME = "airwave_periodic_sync"
+    private const val IMMEDIATE_NAME = "airwave_immediate_sync"
 
     private fun connectedConstraints(): Constraints =
         Constraints.Builder()
@@ -21,7 +23,11 @@ object SyncScheduler {
         val req = OneTimeWorkRequestBuilder<SyncWorker>()
             .setConstraints(connectedConstraints())
             .build()
-        WorkManager.getInstance(context).enqueue(req)
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            IMMEDIATE_NAME,
+            ExistingWorkPolicy.KEEP,
+            req
+        )
     }
 
     fun schedulePeriodicSync(context: Context, intervalMinutes: Long = 15L) {

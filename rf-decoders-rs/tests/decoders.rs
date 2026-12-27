@@ -88,3 +88,48 @@ fn decodes_ais_class_a_payload() {
     assert_eq!(r.mmsi, 366053209);
     assert!(r.lat.is_some() && r.lon.is_some());
 }
+
+#[test]
+fn aprs_handles_multibyte_utf8_without_panicking() {
+    let encode_addr = |call: &str, ssid: u8, last: bool| -> [u8; 7] {
+        let mut out = [b' ' << 1; 7];
+        for (i, ch) in call.bytes().take(6).enumerate() {
+            out[i] = ch << 1;
+        }
+        out[6] = 0x60 | ((ssid & 0x0F) << 1) | if last { 1 } else { 0 };
+        out
+    };
+    let mut body = Vec::new();
+    body.extend_from_slice(&encode_addr("APRS", 0, false));
+    body.extend_from_slice(&encode_addr("M0XYZ", 1, true));
+    body.extend_from_slice(&[0x03, 0xF0]);
+    body.extend_from_slice("!\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}".as_bytes());
+    let fcs = aprs::crc16_ccitt(&body);
+    body.extend_from_slice(&fcs.to_le_bytes());
+
+    let pkt = aprs::decode_ax25_frame(&body).expect("should not panic on UTF-8 bytes");
+    assert!(pkt.lat.is_none() && pkt.lon.is_none());
+}
+
+#[test]
+fn ais_rejects_invalid_armor_and_fill_bits() {
+    let base = "15M67FC000G?ufbE`FepT@3n00Sa";
+    assert!(ais::decode_6bit_payload(base, 6).is_none());
+    for bad in ['X', '_', ' ', '\x7F'] {
+        let mut chars: Vec<char> = base.chars().collect();
+        chars[5] = bad;
+        let mutated: String = chars.into_iter().collect();
+        assert!(ais::decode_6bit_payload(&mutated, 0).is_none(), "expected reject for {bad:?}");
+    }
+}
+
+#[test]
+fn ffi_rejects_overflow_sample_count() {
+    use airwave_rf_decoders::ffi::{airwave_rs_decode_adsb_iq, AirwaveRsAdsbMsg};
+    let iq = [0.0f32; 4];
+    let mut out = [AirwaveRsAdsbMsg::default(); 2];
+    assert_eq!(
+        airwave_rs_decode_adsb_iq(iq.as_ptr(), usize::MAX, 51.0, 1.0, out.as_mut_ptr(), 2),
+        0
+    );
+}

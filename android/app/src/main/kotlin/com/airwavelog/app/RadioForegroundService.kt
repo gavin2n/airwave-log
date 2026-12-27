@@ -109,12 +109,25 @@ class RadioForegroundService : LifecycleService() {
         } else {
             0
         }
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildNotification("Standby — waiting for RTL2832U or rtl_tcp"),
-            fgsType
-        )
+        runCatching {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification("Standby — waiting for RTL2832U or rtl_tcp"),
+                fgsType
+            )
+        }.onFailure {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                runCatching {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        buildNotification("Standby — waiting for RTL2832U or rtl_tcp"),
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    )
+                }.onFailure { stopSelf() }
+            }
+        }
         startLocationUpdatesIfPermitted()
         observeAutoCommands()
     }
@@ -202,18 +215,19 @@ class RadioForegroundService : LifecycleService() {
         pcm16k: FloatArray,
         durationMs: Long
     ) {
-        val nowIso = Instant.now().toString()
-        val cuuid = "live-${UUID.randomUUID().toString().take(12)}"
-        val audioFile = File(filesDir, "audio/${cuuid}_denoised.${audioEncoder.fileExtension}")
-        audioEncoder.encode(audioFile, pcm16k, 16_000)
-        val stt = transcriber.transcribe(pcm16k, band = band, batteryTempC = batteryTempC)
-        val (urgency, _) = LocalEntityTagger.classify(stt.text)
         val prefs = getSharedPreferences(SyncWorker.PREFS_NAME, Context.MODE_PRIVATE)
         heltecGuard.excludeEu868 = prefs.getBoolean("heltec_exclude_868", true)
         if (heltecGuard.shouldSuppress(freqHz)) {
             updateStatusNotification("Suppressed Heltec V4 LoRa band %.3f MHz".format(freqHz / 1_000_000.0))
             return
         }
+
+        val nowIso = Instant.now().toString()
+        val cuuid = "live-${UUID.randomUUID()}"
+        val audioFile = File(filesDir, "audio/${cuuid}_denoised.${audioEncoder.fileExtension}")
+        audioEncoder.encode(audioFile, pcm16k, 16_000)
+        val stt = transcriber.transcribe(pcm16k, band = band, batteryTempC = batteryTempC)
+        val (urgency, _) = LocalEntityTagger.classify(stt.text)
 
         val loc = lastLocation
         val txEntity = TransmissionEntity(
@@ -273,8 +287,11 @@ class RadioForegroundService : LifecycleService() {
         SyncScheduler.enqueueImmediateSync(this)
     }
 
+    private fun hasFineLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
     private fun hasLocationPermission(): Boolean =
-        ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+        hasFineLocationPermission() ||
             ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
     @SuppressLint("MissingPermission")
@@ -283,9 +300,14 @@ class RadioForegroundService : LifecycleService() {
         runCatching {
             val lm = getSystemService(LocationManager::class.java) ?: return
             locationManager = lm
-            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 15_000L, 50f, gpsListener)
+            val provider = when {
+                hasFineLocationPermission() && lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ->
+                    LocationManager.GPS_PROVIDER
+                lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) ->
+                    LocationManager.NETWORK_PROVIDER
+                else -> return
             }
+            lm.requestLocationUpdates(provider, 15_000L, 50f, gpsListener)
         }
     }
 

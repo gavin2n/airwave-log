@@ -6,18 +6,14 @@ namespace AirwaveLog.Server;
 
 internal static partial class Analyzer
 {
-    private static readonly string[] EmergencyKeywords =
-    [
-        "MAYDAY", "PAN-PAN", "PAN PAN", "MEDEVAC", "MAN OVERBOARD",
-        "FLASH FLOOD", "ROLLOVER", "EMERGENCY", "FIRE", "SINKING", "DISTRESS"
-    ];
+    [GeneratedRegex(@"\b(?:MAYDAY|PAN-PAN|PAN PAN|MEDEVAC|MAN OVERBOARD|FLASH FLOOD|ROLLOVER|EMERGENCY|FIRE|SINKING|DISTRESS)\b")]
+    private static partial Regex EmergencyKeywordRegex();
 
-    private static readonly string[] WatchKeywords =
-    [
-        "SECURITE", "GALE WARNING", "SMALL CRAFT WARNING", "ROAD CLOSED",
-        "CONVOY", "BOGGED", "RECOVERY", "ACCIDENT", "BREAKDOWN",
-        "WIND SHEAR", "SOFT SAND", "CLOSE CALL", "UNKNOWN SIGNAL"
-    ];
+    [GeneratedRegex(@"\b(?:SECURITE|GALE WARNING|SMALL CRAFT WARNING|ROAD CLOSED|CONVOY|BOGGED|RECOVERY|ACCIDENT|BREAKDOWN|WIND SHEAR|SOFT SAND|CLOSE CALL|UNKNOWN SIGNAL)\b")]
+    private static partial Regex WatchKeywordRegex();
+
+    [GeneratedRegex(@"^[A-Za-z0-9_-]{4,128}\z")]
+    private static partial Regex SafeUuidRegex();
 
     [GeneratedRegex(@"\b(?:BAW\d{1,4}|RYR\d{1,4}|EZY\d{1,4}|RAM\d{1,4}|AFR\d{1,4}|KLM\d{1,4}|DLH\d{1,4}|IBE\d{1,4}|VIR\d{1,4}|SHT\d{1,4}|G-[A-Z]{4}|F-[A-Z]{4}|EC-[A-Z]{3}|CN-[A-Z]{3}|CN8[A-Z0-9-]{1,4}|M0[A-Z0-9]{2,4}|G0[A-Z0-9]{2,4}|EA7[A-Z0-9]{2,4})\b")]
     private static partial Regex CallsignRegex();
@@ -34,12 +30,15 @@ internal static partial class Analyzer
     [GeneratedRegex(@"[A-Za-z0-9_-]+")]
     private static partial Regex TokenRegex();
 
+    public static bool IsSafeUuid(string? uuid) =>
+        !string.IsNullOrEmpty(uuid) && SafeUuidRegex().IsMatch(uuid);
+
     public static (string Urgency, List<string> Keywords, Dictionary<string, List<string>> Entities) Analyze(string transcript)
     {
         var text = transcript ?? "";
         var upper = text.ToUpperInvariant();
-        var emerg = EmergencyKeywords.Where(k => upper.Contains(k, StringComparison.Ordinal)).ToList();
-        var watch = WatchKeywords.Where(k => upper.Contains(k, StringComparison.Ordinal)).ToList();
+        var emerg = EmergencyKeywordRegex().Matches(upper).Select(m => m.Value).Distinct(StringComparer.Ordinal).ToList();
+        var watch = WatchKeywordRegex().Matches(upper).Select(m => m.Value).Distinct(StringComparer.Ordinal).ToList();
         var keywords = emerg.Concat(watch).Distinct(StringComparer.Ordinal).OrderBy(k => k, StringComparer.Ordinal).ToList();
         var urgency = emerg.Count > 0 ? "EMERGENCY" : watch.Count > 0 ? "WATCH" : "NORMAL";
 
@@ -57,7 +56,7 @@ internal static partial class Analyzer
 
     public static string SanitizeFtsQuery(string raw)
     {
-        var tokens = TokenRegex().Matches(raw.Trim()).Select(m => $"\"{m.Value}\"*").ToList();
+        var tokens = TokenRegex().Matches(raw.Trim()).Take(16).Select(m => $"\"{m.Value}\"*").ToList();
         return string.Join(' ', tokens);
     }
 

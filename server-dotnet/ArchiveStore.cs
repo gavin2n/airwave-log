@@ -146,6 +146,15 @@ internal sealed class ArchiveStore : IDisposable
                 bins_json TEXT NOT NULL DEFAULT '[]',
                 FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE SET NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_tx_started ON transmissions(started_utc);
+            CREATE INDEX IF NOT EXISTS idx_tx_latlon ON transmissions(lat, lon);
+            CREATE INDEX IF NOT EXISTS idx_tx_freq ON transmissions(freq_hz);
+            CREATE INDEX IF NOT EXISTS idx_tx_band_urgency ON transmissions(band, urgency);
+            CREATE INDEX IF NOT EXISTS idx_tx_trip ON transmissions(trip_id);
+            CREATE INDEX IF NOT EXISTS idx_tx_thread ON transmissions(thread_id);
+            CREATE INDEX IF NOT EXISTS idx_tel_obs_latlon ON telemetry_points(observed_utc, lat, lon);
+            CREATE INDEX IF NOT EXISTS idx_tel_source ON telemetry_points(source);
+            CREATE INDEX IF NOT EXISTS idx_track_trip_obs ON track_points(trip_id, observed_utc);
             """));
     }
 
@@ -246,7 +255,8 @@ internal sealed class ArchiveStore : IDisposable
                         INSERT INTO trips (id, device_id, name, mode, region, started_utc, ended_utc, notes)
                         VALUES (?,?,?,?,?,?,?,?)
                         ON CONFLICT(id) DO UPDATE SET name=excluded.name, mode=excluded.mode, region=excluded.region,
-                            ended_utc=COALESCE(excluded.ended_utc, trips.ended_utc), notes=excluded.notes
+                            ended_utc=COALESCE(excluded.ended_utc, trips.ended_utc),
+                            notes=CASE WHEN excluded.notes <> '' THEN excluded.notes ELSE trips.notes END
                         """);
                     st.BindText(1, req.Trip.Id).BindText(2, req.Device.Id).BindText(3, req.Trip.Name)
                       .BindText(4, req.Trip.Mode).BindText(5, req.Trip.Region).BindText(6, req.Trip.StartedUtc)
@@ -374,7 +384,10 @@ internal sealed class ArchiveStore : IDisposable
             }
             catch
             {
-                db.Exec("ROLLBACK");
+                if (!db.IsAutoCommit())
+                {
+                    try { db.Exec("ROLLBACK"); } catch { }
+                }
                 throw;
             }
         });
@@ -396,6 +409,11 @@ internal sealed class ArchiveStore : IDisposable
     public (int Status, AudioUploadResponse? Body, string? Error) SaveAudio(
         string clientUuid, string variant, string fileName, byte[] content, string? expectedSha256)
     {
+        if (!Analyzer.IsSafeUuid(clientUuid))
+            return (400, null, "Invalid client_uuid");
+        if (variant is not ("raw" or "denoised"))
+            return (400, null, "Invalid variant");
+
         var digest = Convert.ToHexString(SHA256.HashData(content)).ToLowerInvariant();
         if (!string.IsNullOrWhiteSpace(expectedSha256) && !string.Equals(expectedSha256.Trim(), digest, StringComparison.OrdinalIgnoreCase))
             return (422, null, "SHA-256 checksum mismatch");
@@ -403,28 +421,58 @@ internal sealed class ArchiveStore : IDisposable
         var ext = Path.GetExtension(fileName ?? "clip.wav").ToLowerInvariant();
         if (ext is not (".opus" or ".ogg" or ".wav" or ".flac" or ".m4a")) ext = ".wav";
         var destName = $"{clientUuid}_{variant}{ext}";
-        var fullPath = Path.GetFullPath(Path.Combine(AudioDir, destName));
-        if (!fullPath.StartsWith(AudioDir + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        var audioRoot = Path.TrimEndingDirectorySeparator(AudioDir);
+        var fullPath = Path.GetFullPath(Path.Combine(audioRoot, destName));
+        if (!fullPath.StartsWith(audioRoot + Path.DirectorySeparatorChar, StringComparison.Ordinal))
             return (400, null, "Unsafe filename path");
 
+        var colPath = variant == "raw" ? "raw_audio_path" : "denoised_audio_path";
+        var colSha = variant == "raw" ? "raw_audio_sha256" : "denoised_audio_sha256";
         long txId = 0;
+        string? oldRel = null;
         var found = _db.WithLock(db =>
         {
-            using (var st = db.Prepare("SELECT id FROM transmissions WHERE client_uuid=?"))
-            {
-                st.BindText(1, clientUuid);
-                if (!st.StepRow()) return false;
-                txId = st.GetInt(0);
-            }
-            File.WriteAllBytes(fullPath, content);
-            var colPath = variant == "raw" ? "raw_audio_path" : "denoised_audio_path";
-            var colSha = variant == "raw" ? "raw_audio_sha256" : "denoised_audio_sha256";
-            using var upd = db.Prepare($"UPDATE transmissions SET {colPath}=?, {colSha}=?, updated_utc=? WHERE id=?");
-            upd.BindText(1, destName).BindText(2, digest).BindText(3, Analyzer.FormatUtc()).BindInt(4, txId);
-            upd.StepDone();
+            using var st = db.Prepare($"SELECT id, {colPath} FROM transmissions WHERE client_uuid=?");
+            st.BindText(1, clientUuid);
+            if (!st.StepRow()) return false;
+            txId = st.GetInt(0);
+            oldRel = st.GetTextNullable(1);
             return true;
         });
         if (!found) return (404, null, "Transmission not found; sync metadata batch first");
+
+        var tmpPath = $"{fullPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllBytes(tmpPath, content);
+            File.Move(tmpPath, fullPath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
+
+        var updated = _db.WithLock(db =>
+        {
+            using var upd = db.Prepare($"UPDATE transmissions SET {colPath}=?, {colSha}=?, updated_utc=? WHERE id=?");
+            upd.BindText(1, destName).BindText(2, digest).BindText(3, Analyzer.FormatUtc()).BindInt(4, txId);
+            upd.StepDone();
+            return db.Changes() > 0;
+        });
+        if (!updated)
+        {
+            try { if (File.Exists(fullPath)) File.Delete(fullPath); } catch { }
+            return (404, null, "Transmission not found; sync metadata batch first");
+        }
+        if (!string.IsNullOrEmpty(oldRel) && !string.Equals(oldRel, destName, StringComparison.Ordinal))
+        {
+            var oldFull = Path.GetFullPath(Path.Combine(audioRoot, oldRel));
+            if (oldFull.StartsWith(audioRoot + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            {
+                try { if (File.Exists(oldFull)) File.Delete(oldFull); } catch { }
+            }
+        }
 
         _broker.Publish("audio_uploaded", JsonSerializer.Serialize(
             new SseAudioEvent { ClientUuid = clientUuid, Variant = variant, TxId = txId },
@@ -448,8 +496,24 @@ internal sealed class ArchiveStore : IDisposable
         var id = st.GetInt(0);
         var rawPath = st.GetTextNullable(32);
         var denPath = st.GetTextNullable(33);
-        var entities = JsonSerializer.Deserialize(st.GetText(28), AppJsonContext.Default.DictionaryStringListString) ?? new();
-        var keywords = JsonSerializer.Deserialize(st.GetText(29), AppJsonContext.Default.ListString) ?? [];
+        Dictionary<string, List<string>> entities;
+        try
+        {
+            entities = JsonSerializer.Deserialize(st.GetText(28), AppJsonContext.Default.DictionaryStringListString) ?? new();
+        }
+        catch (JsonException)
+        {
+            entities = new();
+        }
+        List<string> keywords;
+        try
+        {
+            keywords = JsonSerializer.Deserialize(st.GetText(29), AppJsonContext.Default.ListString) ?? [];
+        }
+        catch (JsonException)
+        {
+            keywords = [];
+        }
         string? audioUrl = !string.IsNullOrEmpty(denPath) ? $"/api/v1/transmissions/{id}/audio?variant=denoised"
             : !string.IsNullOrEmpty(rawPath) ? $"/api/v1/transmissions/{id}/audio?variant=raw" : null;
         return new TransmissionDto
@@ -570,14 +634,24 @@ internal sealed class ArchiveStore : IDisposable
 
     private static TelemetryDto ReadTel(SqliteStmt st)
     {
-        var metaRaw = st.GetText(12);
-        using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(metaRaw) ? "{}" : metaRaw);
+        var metaRaw = st.GetText(13);
+        JsonElement meta;
+        try
+        {
+            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(metaRaw) ? "{}" : metaRaw);
+            meta = doc.RootElement.Clone();
+        }
+        catch (JsonException)
+        {
+            using var empty = JsonDocument.Parse("{}");
+            meta = empty.RootElement.Clone();
+        }
         return new TelemetryDto
         {
             Id = st.GetInt(0), ClientUuid = st.GetText(1), DeviceId = st.GetTextNullable(2), TripId = st.GetTextNullable(3),
             Source = st.GetText(4), TargetId = st.GetText(5), CallsignOrName = st.GetText(6), ObservedUtc = st.GetText(7),
             Lat = st.GetDoubleNullable(8), Lon = st.GetDoubleNullable(9), AltM = st.GetDoubleNullable(10),
-            HeadingDeg = st.GetDoubleNullable(11), Metadata = doc.RootElement.Clone()
+            HeadingDeg = st.GetDoubleNullable(11), SpeedMps = st.GetDoubleNullable(12), Metadata = meta
         };
     }
 
@@ -596,7 +670,7 @@ internal sealed class ArchiveStore : IDisposable
             var tMin = Analyzer.FormatUtc(dt.AddMinutes(-5));
             var tMax = Analyzer.FormatUtc(dt.AddMinutes(5));
             var corr = new List<TelemetryDto>();
-            using (var tst = db.Prepare("SELECT id,client_uuid,device_id,trip_id,source,target_id,callsign_or_name,observed_utc,lat,lon,alt_m,heading_deg,metadata_json FROM telemetry_points WHERE observed_utc BETWEEN ? AND ? ORDER BY observed_utc ASC LIMIT 25"))
+            using (var tst = db.Prepare("SELECT id,client_uuid,device_id,trip_id,source,target_id,callsign_or_name,observed_utc,lat,lon,alt_m,heading_deg,speed_mps,metadata_json FROM telemetry_points WHERE observed_utc BETWEEN ? AND ? ORDER BY observed_utc ASC LIMIT 25"))
             {
                 tst.BindText(1, tMin).BindText(2, tMax);
                 while (tst.StepRow()) corr.Add(ReadTel(tst));
@@ -641,6 +715,31 @@ internal sealed class ArchiveStore : IDisposable
             return get.StepRow() ? ReadTx(get) : null;
         });
 
+    public TransmissionDto? UpdateTranscript(long id, string text, string source, string? language) =>
+        _db.WithLock(db =>
+        {
+            TransmissionDto? existing = null;
+            using (var st = db.Prepare($"SELECT {TxSelectCols} FROM transmissions t WHERE t.id=?"))
+            {
+                st.BindInt(1, id);
+                if (st.StepRow()) existing = ReadTx(st);
+            }
+            if (existing is null) return null;
+            var lang = !string.IsNullOrWhiteSpace(language) ? language.Trim() : existing.Language;
+            var (urg, kws, ents) = Analyzer.Analyze(text);
+            using (var upd = db.Prepare("UPDATE transmissions SET transcript=?,transcript_source=?,language=?,urgency=?,entities_json=?,keywords_json=?,updated_utc=? WHERE id=?"))
+            {
+                upd.BindText(1, text).BindText(2, source).BindText(3, lang)
+                   .BindText(4, urg).BindText(5, JsonSerializer.Serialize(ents, AppJsonContext.Default.DictionaryStringListString))
+                   .BindText(6, JsonSerializer.Serialize(kws, AppJsonContext.Default.ListString))
+                   .BindText(7, Analyzer.FormatUtc()).BindInt(8, id);
+                upd.StepDone();
+            }
+            using var get = db.Prepare($"SELECT {TxSelectCols} FROM transmissions t WHERE t.id=?");
+            get.BindInt(1, id);
+            return get.StepRow() ? ReadTx(get) : null;
+        });
+
     public string? GetAudioFilePath(long id, string variant) =>
         _db.WithLock(db =>
         {
@@ -651,16 +750,16 @@ internal sealed class ArchiveStore : IDisposable
             var den = st.GetTextNullable(1);
             var rel = variant == "raw" ? (raw ?? den) : (den ?? raw);
             if (string.IsNullOrEmpty(rel)) return null;
-            var full = Path.GetFullPath(Path.Combine(AudioDir, rel));
-            return (full.StartsWith(AudioDir + Path.DirectorySeparatorChar, StringComparison.Ordinal) && File.Exists(full)) ? full : null;
+            var audioRoot = Path.TrimEndingDirectorySeparator(AudioDir);
+            var full = Path.GetFullPath(Path.Combine(audioRoot, rel));
+            return (full.StartsWith(audioRoot + Path.DirectorySeparatorChar, StringComparison.Ordinal) && File.Exists(full)) ? full : null;
         });
 
     public DeleteResponse? DeleteTransmission(long id)
     {
-        var removed = new List<string>();
+        string? raw = null, den = null;
         var existed = _db.WithLock(db =>
         {
-            string? raw = null, den = null;
             using (var st = db.Prepare("SELECT raw_audio_path, denoised_audio_path FROM transmissions WHERE id=?"))
             {
                 st.BindInt(1, id);
@@ -668,22 +767,29 @@ internal sealed class ArchiveStore : IDisposable
                 raw = st.GetTextNullable(0);
                 den = st.GetTextNullable(1);
             }
-            foreach (var rel in new[] { raw, den })
+            using var del = db.Prepare("DELETE FROM transmissions WHERE id=?");
+            del.BindInt(1, id);
+            del.StepDone();
+            return db.Changes() > 0;
+        });
+        if (!existed) return null;
+
+        var removed = new List<string>();
+        var audioRoot = Path.TrimEndingDirectorySeparator(AudioDir);
+        foreach (var rel in new[] { raw, den })
+        {
+            if (string.IsNullOrEmpty(rel)) continue;
+            var full = Path.GetFullPath(Path.Combine(audioRoot, rel));
+            if (full.StartsWith(audioRoot + Path.DirectorySeparatorChar, StringComparison.Ordinal) && File.Exists(full))
             {
-                if (string.IsNullOrEmpty(rel)) continue;
-                var full = Path.GetFullPath(Path.Combine(AudioDir, rel));
-                if (full.StartsWith(AudioDir + Path.DirectorySeparatorChar, StringComparison.Ordinal) && File.Exists(full))
+                try
                 {
                     File.Delete(full);
                     removed.Add(rel);
                 }
+                catch { }
             }
-            using var del = db.Prepare("DELETE FROM transmissions WHERE id=?");
-            del.BindInt(1, id);
-            del.StepDone();
-            return true;
-        });
-        if (!existed) return null;
+        }
         _broker.Publish("transmission_deleted", JsonSerializer.Serialize(new SseTxIdEvent { TxId = id }, AppJsonContext.Default.SseTxIdEvent));
         return new DeleteResponse { DeletedId = id, RemovedAudioFiles = removed };
     }
@@ -699,7 +805,7 @@ internal sealed class ArchiveStore : IDisposable
             if (!string.IsNullOrEmpty(endUtc)) { clauses.Add("observed_utc <= ?"); prms.Add(endUtc); }
             var where = clauses.Count > 0 ? " WHERE " + string.Join(" AND ", clauses) : "";
             var items = new List<TelemetryDto>();
-            using var st = db.Prepare($"SELECT id,client_uuid,device_id,trip_id,source,target_id,callsign_or_name,observed_utc,lat,lon,alt_m,heading_deg,metadata_json FROM telemetry_points{where} ORDER BY observed_utc DESC LIMIT ?");
+            using var st = db.Prepare($"SELECT id,client_uuid,device_id,trip_id,source,target_id,callsign_or_name,observed_utc,lat,lon,alt_m,heading_deg,speed_mps,metadata_json FROM telemetry_points{where} ORDER BY observed_utc DESC LIMIT ?");
             BindParams(st, prms);
             st.BindInt(prms.Count + 1, limit);
             while (st.StepRow()) items.Add(ReadTel(st));
@@ -812,8 +918,19 @@ internal sealed class ArchiveStore : IDisposable
             using var st = db.Prepare("SELECT id,device_id,vehicle_name,calibrated_utc,bins_json FROM rfi_masks ORDER BY calibrated_utc DESC LIMIT 50");
             while (st.StepRow())
             {
-                using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(st.GetText(4)) ? "[]" : st.GetText(4));
-                items.Add(new RfiMaskDto { Id = st.GetInt(0), DeviceId = st.GetTextNullable(1), VehicleName = st.GetText(2), CalibratedUtc = st.GetText(3), Bins = doc.RootElement.Clone() });
+                var binsRaw = st.GetText(4);
+                JsonElement bins;
+                try
+                {
+                    using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(binsRaw) ? "[]" : binsRaw);
+                    bins = doc.RootElement.Clone();
+                }
+                catch (JsonException)
+                {
+                    using var empty = JsonDocument.Parse("[]");
+                    bins = empty.RootElement.Clone();
+                }
+                items.Add(new RfiMaskDto { Id = st.GetInt(0), DeviceId = st.GetTextNullable(1), VehicleName = st.GetText(2), CalibratedUtc = st.GetText(3), Bins = bins });
             }
             return new RfiMaskListResponse { Items = items };
         });

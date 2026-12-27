@@ -4,12 +4,23 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import threading
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
 
 from airwave_server.adapters.base import TranscriberPort, TranscriptionResult
+
+
+def _is_http_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def _sanitize_header_value(val: str) -> str:
+    return val.replace("\r", " ").replace("\n", " ").replace('"', "").replace("\\", "").strip()
 
 
 class NullTranscriberAdapter:
@@ -34,23 +45,25 @@ class HttpWhisperAdapter:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.whisper_url)
+        return _is_http_url(self.whisper_url)
 
     def retranscribe(self, audio_path: Path, language: str = "en") -> TranscriptionResult | None:
-        if not self.whisper_url or not audio_path.is_file():
+        if not self.enabled or not audio_path.is_file():
             return None
 
+        safe_lang = _sanitize_header_value(language or "en") or "en"
+        safe_name = _sanitize_header_value(audio_path.name) or "clip.wav"
         boundary = f"----AirwaveWhisper{uuid.uuid4().hex}"
         audio_bytes = audio_path.read_bytes()
         parts: list[bytes] = [
             (
                 f"--{boundary}\r\n"
                 'Content-Disposition: form-data; name="language"\r\n\r\n'
-                f"{language or 'en'}\r\n"
+                f"{safe_lang}\r\n"
             ).encode("utf-8"),
             (
                 f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="file"; filename="{audio_path.name}"\r\n'
+                f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
                 "Content-Type: application/octet-stream\r\n\r\n"
             ).encode("utf-8")
             + audio_bytes
@@ -70,7 +83,7 @@ class HttpWhisperAdapter:
             return None
         return TranscriptionResult(
             text=text,
-            language=str(payload.get("language") or language or "en"),
+            language=str(payload.get("language") or safe_lang),
             backend=self.backend_name,
         )
 
@@ -92,6 +105,7 @@ class FasterWhisperAdapter:
         self.compute_type = compute_type
         self._model_factory = model_factory
         self._model: Any = None
+        self._model_lock = threading.Lock()
 
     @classmethod
     def is_available(cls) -> bool:
@@ -103,19 +117,21 @@ class FasterWhisperAdapter:
 
     def _get_model(self) -> Any:
         if self._model is None:
-            if self._model_factory is not None:
-                self._model = self._model_factory(
-                    self.model_size,
-                    device=self.device,
-                    compute_type=self.compute_type,
-                )
-            else:
-                from faster_whisper import WhisperModel  # type: ignore[import-not-found]
-                self._model = WhisperModel(
-                    self.model_size,
-                    device=self.device,
-                    compute_type=self.compute_type,
-                )
+            with self._model_lock:
+                if self._model is None:
+                    if self._model_factory is not None:
+                        self._model = self._model_factory(
+                            self.model_size,
+                            device=self.device,
+                            compute_type=self.compute_type,
+                        )
+                    else:
+                        from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+                        self._model = WhisperModel(
+                            self.model_size,
+                            device=self.device,
+                            compute_type=self.compute_type,
+                        )
         return self._model
 
     def retranscribe(self, audio_path: Path, language: str = "en") -> TranscriptionResult | None:

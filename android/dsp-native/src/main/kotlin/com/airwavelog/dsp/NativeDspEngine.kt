@@ -1,6 +1,9 @@
 package com.airwavelog.dsp
 
 import java.io.Closeable
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 enum class TunerRole {
     VOICE,
@@ -8,43 +11,62 @@ enum class TunerRole {
 }
 
 class NativeDspEngine : Closeable {
+    private val lock = ReentrantReadWriteLock()
     private var handle: Long = nativeCreate()
 
     fun openFileIq(path: String, loop: Boolean = false): Boolean =
-        nativeOpenFileIq(handle, path, loop)
+        lock.read { if (handle == 0L) false else nativeOpenFileIq(handle, path, loop) }
 
     fun openRtlTcp(host: String, port: Int = 1234): Boolean =
-        nativeOpenRtlTcp(handle, host, port)
+        lock.read { if (handle == 0L) false else nativeOpenRtlTcp(handle, host, port) }
 
     fun configureUsbFd(fd: Int, ppmOffset: Int, role: TunerRole): Boolean =
-        nativeConfigureUsbFd(handle, fd, ppmOffset, role == TunerRole.HUNTER_TELEMETRY)
+        lock.read {
+            if (handle == 0L) false else nativeConfigureUsbFd(handle, fd, ppmOffset, role == TunerRole.HUNTER_TELEMETRY)
+        }
 
     fun readSpectrumDbfs(centerFreqHz: Long, sampleRateHz: Int = 2_048_000): FloatArray? =
-        nativeReadSpectrumDbfs(handle, centerFreqHz, sampleRateHz)
+        lock.read { if (handle == 0L) null else nativeReadSpectrumDbfs(handle, centerFreqHz, sampleRateHz) }
 
-    fun isAdcOverloaded(): Boolean = nativeIsAdcOverloaded(handle)
+    fun isAdcOverloaded(): Boolean =
+        lock.read { if (handle == 0L) false else nativeIsAdcOverloaded(handle) }
 
-    fun resetRfiMask() = nativeResetRfiMask(handle)
+    fun resetRfiMask() {
+        lock.read { if (handle != 0L) nativeResetRfiMask(handle) }
+    }
 
-    fun calibrateRfiFrame(spectrumDbfs: FloatArray, centerFreqHz: Long, sampleRateHz: Int = 2_048_000) =
-        nativeCalibrateRfiFrame(handle, spectrumDbfs, centerFreqHz, sampleRateHz)
+    fun calibrateRfiFrame(spectrumDbfs: FloatArray, centerFreqHz: Long, sampleRateHz: Int = 2_048_000) {
+        lock.read {
+            if (handle != 0L) nativeCalibrateRfiFrame(handle, spectrumDbfs, centerFreqHz, sampleRateHz)
+        }
+    }
 
-    fun finalizeRfiMask(): LongArray = nativeFinalizeRfiMask(handle)
+    fun finalizeRfiMask(): LongArray =
+        lock.read { if (handle == 0L) LongArray(0) else nativeFinalizeRfiMask(handle) }
 
     fun detectCloseCall(spectrumDbfs: FloatArray, centerFreqHz: Long, sampleRateHz: Int = 2_048_000): LongArray =
-        nativeDetectCloseCall(handle, spectrumDbfs, centerFreqHz, sampleRateHz)
+        lock.read {
+            if (handle == 0L) LongArray(0) else nativeDetectCloseCall(handle, spectrumDbfs, centerFreqHz, sampleRateHz)
+        }
 
-    fun closeSource() = nativeCloseSource(handle)
+    fun closeSource() {
+        lock.read { if (handle != 0L) nativeCloseSource(handle) }
+    }
 
-    fun setCenterFreq(freqHz: Long): Boolean = nativeSetCenterFreq(handle, freqHz)
+    fun setCenterFreq(freqHz: Long): Boolean =
+        lock.read { if (handle == 0L) false else nativeSetCenterFreq(handle, freqHz) }
 
-    fun setSampleRate(rateHz: Int): Boolean = nativeSetSampleRate(handle, rateHz)
+    fun setSampleRate(rateHz: Int): Boolean =
+        lock.read { if (handle == 0L) false else nativeSetSampleRate(handle, rateHz) }
 
-    fun setGainTenthsDb(gainTenthsDb: Int): Boolean = nativeSetGainTenthsDb(handle, gainTenthsDb)
+    fun setGainTenthsDb(gainTenthsDb: Int): Boolean =
+        lock.read { if (handle == 0L) false else nativeSetGainTenthsDb(handle, gainTenthsDb) }
 
-    fun setPpmOffset(ppm: Int): Boolean = nativeSetPpmOffset(handle, ppm)
+    fun setPpmOffset(ppm: Int): Boolean =
+        lock.read { if (handle == 0L) false else nativeSetPpmOffset(handle, ppm) }
 
-    fun detectAdsbCallsign(): String? = nativeDetectAdsbCallsign(handle)
+    fun detectAdsbCallsign(): String? =
+        lock.read { if (handle == 0L) null else nativeDetectAdsbCallsign(handle) }
 
     fun demodulateAudio(
         centerFreqHz: Long,
@@ -52,14 +74,20 @@ class NativeDspEngine : Closeable {
         sampleRateHz: Int = 2_048_000,
         modType: Int = 1,
         bandwidthHz: Int = 12_500
-    ): FloatArray? = nativeDemodulateAudio(handle, centerFreqHz, targetFreqHz, sampleRateHz, modType, bandwidthHz)
+    ): FloatArray? = lock.read {
+        if (handle == 0L) null
+        else nativeDemodulateAudio(handle, centerFreqHz, targetFreqHz, sampleRateHz, modType, bandwidthHz)
+    }
 
     fun classifyGeofence(lat: Double, lon: Double): String = nativeClassifyGeofence(lat, lon)
 
     override fun close() {
-        if (handle != 0L) {
-            nativeDestroy(handle)
-            handle = 0L
+        lock.write {
+            if (handle != 0L) {
+                val ptr = handle
+                handle = 0L
+                nativeDestroy(ptr)
+            }
         }
     }
 

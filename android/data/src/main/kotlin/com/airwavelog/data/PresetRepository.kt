@@ -37,7 +37,7 @@ class PresetRepository(private val db: AirwaveDatabase) {
             )
         }
         if (entities.isNotEmpty()) {
-            db.presetDao().insertAll(entities)
+            db.presetDao().insertIgnoreAll(entities)
         }
     }
 
