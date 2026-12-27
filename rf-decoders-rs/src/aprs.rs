@@ -7,6 +7,8 @@ pub struct AprsPacket {
     pub digipeaters: Vec<String>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
+    pub symbol_table: char,
+    pub symbol_code: char,
     pub comment: String,
 }
 
@@ -114,22 +116,31 @@ pub fn decode_ax25_frame(frame_with_fcs: &[u8]) -> Option<AprsPacket> {
         return None;
     }
     let info = &body[pos + 2..];
-    let (lat, lon, comment) = if matches!(info.first(), Some(b'!') | Some(b'=')) {
-        let rest = &info[1..];
-        if rest.len() >= 19 && rest[..19].is_ascii() {
-            let lat = std::str::from_utf8(&rest[..8])
-                .ok()
-                .and_then(|s| parse_ddmm(s, 2, 'N', 'S'));
-            let lon = std::str::from_utf8(&rest[9..18])
-                .ok()
-                .and_then(|s| parse_ddmm(s, 3, 'E', 'W'));
-            (lat, lon, String::from_utf8_lossy(&rest[19..]).trim().to_string())
+    let (lat, lon, symbol_table, symbol_code, comment) =
+        if matches!(info.first(), Some(b'!') | Some(b'=')) {
+            let rest = &info[1..];
+            if rest.len() >= 19 && rest[..19].is_ascii() {
+                let lat = std::str::from_utf8(&rest[..8])
+                    .ok()
+                    .and_then(|s| parse_ddmm(s, 2, 'N', 'S'));
+                let sym_tbl = rest[8] as char;
+                let lon = std::str::from_utf8(&rest[9..18])
+                    .ok()
+                    .and_then(|s| parse_ddmm(s, 3, 'E', 'W'));
+                let sym_code = rest[18] as char;
+                (
+                    lat,
+                    lon,
+                    sym_tbl,
+                    sym_code,
+                    String::from_utf8_lossy(&rest[19..]).trim().to_string(),
+                )
+            } else {
+                (None, None, '/', '>', String::from_utf8_lossy(rest).trim().to_string())
+            }
         } else {
-            (None, None, String::from_utf8_lossy(rest).trim().to_string())
-        }
-    } else {
-        (None, None, String::from_utf8_lossy(info).trim().to_string())
-    };
+            (None, None, '/', '>', String::from_utf8_lossy(info).trim().to_string())
+        };
 
     Some(AprsPacket {
         dest: addrs[0].clone(),
@@ -137,6 +148,8 @@ pub fn decode_ax25_frame(frame_with_fcs: &[u8]) -> Option<AprsPacket> {
         digipeaters: addrs[2..].to_vec(),
         lat,
         lon,
+        symbol_table,
+        symbol_code,
         comment,
     })
 }

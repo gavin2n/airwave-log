@@ -5,9 +5,10 @@ import io
 import json
 from typing import Any
 
-from fastapi import APIRouter, File, Query, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import StreamingResponse
 
+from airwave_server.auth import require_sync_auth
 from airwave_server.db import get_presets_path
 
 router = APIRouter(prefix="/api/v1/presets", tags=["presets"])
@@ -59,9 +60,21 @@ def export_chirp_csv() -> StreamingResponse:
     )
 
 
+MAX_CHIRP_BYTES = 2 * 1024 * 1024
+
+
 @router.post("/chirp")
-async def parse_chirp_csv(file: UploadFile = File(...)) -> dict[str, Any]:
-    raw = (await file.read()).decode("utf-8", errors="replace")
+async def parse_chirp_csv(
+    file: UploadFile = File(...),
+    _: None = Depends(require_sync_auth),
+) -> dict[str, Any]:
+    data = await file.read(MAX_CHIRP_BYTES + 1)
+    if len(data) > MAX_CHIRP_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="CHIRP CSV exceeds 2 MB limit",
+        )
+    raw = data.decode("utf-8", errors="replace")
     reader = csv.DictReader(io.StringIO(raw))
     imported = []
     for row in reader:

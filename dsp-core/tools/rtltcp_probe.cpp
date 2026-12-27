@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "airwavelog/demodulator.hpp"
+#include "airwavelog/dsp_backend.hpp"
 #include "airwavelog/fft_engine.hpp"
 #include "airwavelog/iq_source.hpp"
 #include "airwavelog/telemetry_decoders.hpp"
@@ -96,8 +97,8 @@ int main(int argc, char** argv) {
     if (mode == "spectrum") {
         IqBlock block;
         if (!src.read_block(4096, block)) return 4;
-        FftEngine fft(4096);
-        const auto frame = fft.compute_spectrum(block.samples, freq_hz, rate_hz);
+        auto fft = make_fft_backend(4096, "auto");
+        const auto frame = fft->compute_spectrum(block.samples, freq_hz, rate_hz);
         std::size_t peak_bin = 0;
         float peak_db = -999.0f;
         for (std::size_t i = 0; i < frame.power_dbfs.size(); ++i) {
@@ -116,8 +117,8 @@ int main(int argc, char** argv) {
     if (mode == "nfm") {
         IqBlock block;
         if (!src.read_block(16384 * 6, block)) return 4;
-        VfoChannel vfo(target_hz, Modulation::NFM, 16000, 16000);
-        auto audio = vfo.process(block.samples, freq_hz, rate_hz);
+        auto demod = make_demod_backend(target_hz, Modulation::NFM, 16000, 16000, "auto");
+        auto audio = demod->process(block.samples, freq_hz, rate_hz);
         BandpassFilter300_3000 bp(16000.0f);
         bp.process_buffer(audio);
         if (!wav_out.empty()) {
@@ -130,7 +131,7 @@ int main(int argc, char** argv) {
     }
 
     if (mode == "closecall") {
-        FftEngine fft(1024);
+        auto fft = make_fft_backend(1024, "auto");
         RfiSpurMask mask(10.0f);
         if (!cal_port_str.empty()) {
             const uint16_t cal_port = static_cast<uint16_t>(std::stoi(cal_port_str));
@@ -143,7 +144,7 @@ int main(int argc, char** argv) {
             for (int k = 0; k < 4; ++k) {
                 IqBlock cb;
                 if (!cal_src.read_block(1024, cb)) break;
-                mask.add_calibration_frame(fft.compute_spectrum(cb.samples, freq_hz, rate_hz));
+                mask.add_calibration_frame(fft->compute_spectrum(cb.samples, freq_hz, rate_hz));
             }
             mask.finalize_calibration();
         }
@@ -153,7 +154,7 @@ int main(int argc, char** argv) {
 
         IqBlock live;
         if (!src.read_block(1024, live)) return 4;
-        const auto frame = fft.compute_spectrum(live.samples, freq_hz, rate_hz);
+        const auto frame = fft->compute_spectrum(live.samples, freq_hz, rate_hz);
         CloseCallDetector cc(12.0f, 3);
         const auto hits = cc.detect(frame, mask.is_calibrated() ? &mask : nullptr);
         std::cout << "HITS count=" << hits.size();
@@ -165,15 +166,14 @@ int main(int argc, char** argv) {
     if (mode == "adsb") {
         IqBlock block;
         if (!src.read_block(16384, block)) return 4;
-        const auto frames = AdsbDecoder::detect_preambles_iq(block.samples);
+        auto adsb = make_adsb_backend("auto");
+        const auto msgs = adsb->decode_iq_stream(block.samples, 52.25, 3.9, rate_hz);
         std::size_t printed = 0;
-        for (const auto& fr : frames) {
-            const auto msg = AdsbDecoder::decode_df17(fr, 52.25, 3.9);
-            if (!msg.has_value()) continue;
-            std::cout << "ADSB icao=" << AdsbDecoder::format_icao(msg->icao)
-                      << " tc=" << static_cast<int>(msg->type_code);
-            if (!msg->callsign.empty()) std::cout << " callsign=" << msg->callsign;
-            if (msg->altitude_ft.has_value()) std::cout << " alt_ft=" << *msg->altitude_ft;
+        for (const auto& msg : msgs) {
+            std::cout << "ADSB icao=" << AdsbDecoder::format_icao(msg.icao)
+                      << " tc=" << static_cast<int>(msg.type_code);
+            if (!msg.callsign.empty()) std::cout << " callsign=" << msg.callsign;
+            if (msg.altitude_ft.has_value()) std::cout << " alt_ft=" << *msg.altitude_ft;
             std::cout << "\n";
             ++printed;
         }

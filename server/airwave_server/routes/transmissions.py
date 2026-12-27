@@ -270,7 +270,11 @@ def get_transmission(tx_id: int) -> dict[str, Any]:
 
 
 @router.patch("/transmissions/{tx_id}")
-def patch_transmission(tx_id: int, body: TransmissionPatch) -> dict[str, Any]:
+def patch_transmission(
+    tx_id: int,
+    body: TransmissionPatch,
+    _: None = Depends(require_sync_auth),
+) -> dict[str, Any]:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM transmissions WHERE id = ?", (tx_id,)).fetchone()
         if not row:
@@ -328,7 +332,10 @@ def stream_audio(tx_id: int, variant: str = Query(default="denoised", pattern="^
 
 
 @router.post("/transmissions/{tx_id}/retranscribe")
-def retranscribe_transmission(tx_id: int) -> dict[str, Any]:
+def retranscribe_transmission(
+    tx_id: int,
+    _: None = Depends(require_sync_auth),
+) -> dict[str, Any]:
     if not _worker.enabled:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -340,19 +347,28 @@ def retranscribe_transmission(tx_id: int) -> dict[str, Any]:
         if not row:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transmission not found")
         rel = row["denoised_audio_path"] or row["raw_audio_path"]
-        if not rel:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No audio clip stored for this transmission")
+        language = row["language"] or "en"
+        band = row["band"]
+        freq_hz = row["freq_hz"]
 
-        audio_dir = get_audio_dir().resolve()
-        full_path = (audio_dir / rel).resolve()
-        if full_path.parent != audio_dir or not full_path.is_file():
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio file missing on disk")
+    if not rel:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No audio clip stored for this transmission")
 
-        result = _worker.retranscribe(full_path, language=row["language"] or "en")
-        if not result:
-            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Whisper endpoint returned empty transcript")
+    audio_dir = get_audio_dir().resolve()
+    full_path = (audio_dir / rel).resolve()
+    if full_path.parent != audio_dir or not full_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio file missing on disk")
 
-        analysis = analyze_transmission(result["text"], band=row["band"], freq_hz=row["freq_hz"])
+    try:
+        result = _worker.retranscribe(full_path, language=language)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Whisper endpoint error: {exc}") from exc
+
+    if not result:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Whisper endpoint returned empty transcript")
+
+    analysis = analyze_transmission(result["text"], band=band, freq_hz=freq_hz)
+    with get_conn() as conn:
         conn.execute(
             """
             UPDATE transmissions
@@ -367,6 +383,8 @@ def retranscribe_transmission(tx_id: int) -> dict[str, Any]:
             ),
         )
         updated = conn.execute("SELECT * FROM transmissions WHERE id = ?", (tx_id,)).fetchone()
+        if not updated:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transmission not found")
 
     broker.publish("transmission_updated", {"tx_id": tx_id})
     return _row_to_dict(updated)
@@ -397,7 +415,10 @@ def rssi_trend(tx_id: int, freq_tolerance_hz: int = Query(default=5000, ge=100, 
 
 
 @router.delete("/transmissions/{tx_id}")
-def delete_transmission(tx_id: int) -> dict[str, Any]:
+def delete_transmission(
+    tx_id: int,
+    _: None = Depends(require_sync_auth),
+) -> dict[str, Any]:
     with get_conn() as conn:
         row = conn.execute(
             "SELECT raw_audio_path, denoised_audio_path FROM transmissions WHERE id = ?",
@@ -405,18 +426,19 @@ def delete_transmission(tx_id: int) -> dict[str, Any]:
         ).fetchone()
         if not row:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transmission not found")
-
-        audio_dir = get_audio_dir().resolve()
-        removed_files: list[str] = []
-        for rel in (row["raw_audio_path"], row["denoised_audio_path"]):
-            if not rel:
-                continue
-            target = (audio_dir / rel).resolve()
-            if target.parent == audio_dir and target.is_file():
-                target.unlink()
-                removed_files.append(rel)
-
+        raw_rel = row["raw_audio_path"]
+        den_rel = row["denoised_audio_path"]
         conn.execute("DELETE FROM transmissions WHERE id = ?", (tx_id,))
+
+    audio_dir = get_audio_dir().resolve()
+    removed_files: list[str] = []
+    for rel in (raw_rel, den_rel):
+        if not rel:
+            continue
+        target = (audio_dir / rel).resolve()
+        if target.parent == audio_dir and target.is_file():
+            target.unlink()
+            removed_files.append(rel)
 
     broker.publish("transmission_deleted", {"tx_id": tx_id})
     return {"deleted_id": tx_id, "removed_audio_files": removed_files}
@@ -582,3 +604,137 @@ def export_csv(
         media_type="text/csv",
         headers={"Content-Disposition": 'attachment; filename="airwave_log.csv"'},
     )
+
+
+def _map_cot_type(label_or_source: str, urgency: str = "NORMAL") -> str:
+    if urgency.upper() == "EMERGENCY":
+        return "b-a-o-tbl"
+    key = (label_or_source or "").upper()
+    if key in ("ADSB", "ADS-B", "ACARS", "VDL2"):
+        return "a-n-A-C-F"
+    if key == "AIS":
+        return "a-n-S"
+    if key == "APRS":
+        return "a-n-G-U-C"
+    if key == "TPMS":
+        return "b-m-p-s-m"
+    if key in ("CLOSE_CALL", "CLOSECALL"):
+        return "b-m-p-s-p-loc"
+    return "b-m-p-s-p-loc"
+
+
+def _build_cot_event(
+    uid: str,
+    cot_type: str,
+    observed_utc: str,
+    stale_seconds: int,
+    lat: float,
+    lon: float,
+    alt_m: float | None,
+    heading_deg: float | None,
+    speed_mps: float | None,
+    callsign: str,
+    remarks: str,
+) -> str:
+    start = parse_utc(observed_utc)
+    clamped_stale = max(30, min(86400, stale_seconds))
+    stale = start + timedelta(seconds=clamped_stale)
+    time_str = format_utc(start)
+    stale_str = format_utc(stale)
+    hae = alt_m if alt_m is not None else 0.0
+    track = ""
+    if heading_deg is not None or speed_mps is not None:
+        course = heading_deg if heading_deg is not None else 0.0
+        speed = speed_mps if speed_mps is not None else 0.0
+        track = f'<track course="{course:.1f}" speed="{speed:.1f}"/>'
+    short_remarks = (remarks or "").strip()
+    if len(short_remarks) > 200:
+        short_remarks = short_remarks[:197] + "..."
+    return (
+        f'<event version="2.0" uid="{_escape_xml(uid)}" type="{_escape_xml(cot_type)}" '
+        f'time="{time_str}" start="{time_str}" stale="{stale_str}" how="m-g">'
+        f'<point lat="{lat:.6f}" lon="{lon:.6f}" hae="{hae:.1f}" ce="9999999.0" le="9999999.0"/>'
+        f'<detail><contact callsign="{_escape_xml(callsign)}"/>{track}'
+        f"<remarks>{_escape_xml(short_remarks)}</remarks></detail></event>"
+    )
+
+
+@router.get("/export/cot")
+def export_cot(
+    trip_id: str | None = None,
+    limit: int = Query(default=200, ge=1, le=1000),
+    stale_seconds: int = Query(default=300, ge=30, le=86400),
+) -> Response:
+    events: list[str] = []
+    with get_conn() as conn:
+        if trip_id and trip_id != "ALL":
+            tx_rows = conn.execute(
+                "SELECT * FROM transmissions WHERE trip_id = ? ORDER BY started_utc DESC LIMIT ?",
+                (trip_id, limit),
+            ).fetchall()
+            tel_rows = conn.execute(
+                "SELECT * FROM telemetry_points WHERE trip_id = ? ORDER BY observed_utc DESC LIMIT ?",
+                (trip_id, limit),
+            ).fetchall()
+        else:
+            tx_rows = conn.execute(
+                "SELECT * FROM transmissions ORDER BY started_utc DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            tel_rows = conn.execute(
+                "SELECT * FROM telemetry_points ORDER BY observed_utc DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+
+    for r in tx_rows:
+        if r["lat"] is None or r["lon"] is None:
+            continue
+        freq_mhz = r["freq_hz"] / 1_000_000.0
+        callsign = f"{freq_mhz:.3f} {r['band']}"
+        remarks = f"[Airwave {r['urgency']}] {freq_mhz:.3f} MHz {r['modulation']}"
+        if r["transcript"]:
+            remarks += f" | {r['transcript']}"
+        events.append(
+            _build_cot_event(
+                uid=f"airwave-tx-{r['client_uuid']}",
+                cot_type=_map_cot_type(r["mode"], r["urgency"]),
+                observed_utc=r["started_utc"],
+                stale_seconds=stale_seconds,
+                lat=float(r["lat"]),
+                lon=float(r["lon"]),
+                alt_m=float(r["alt_m"]) if r["alt_m"] is not None else 0.0,
+                heading_deg=float(r["heading_deg"]) if r["heading_deg"] is not None else None,
+                speed_mps=float(r["speed_mps"]) if r["speed_mps"] is not None else None,
+                callsign=callsign,
+                remarks=remarks,
+            )
+        )
+
+    tel_stale = min(stale_seconds, 180)
+    for tr in tel_rows:
+        if tr["lat"] is None or tr["lon"] is None:
+            continue
+        source = tr["source"] or "OTHER"
+        callsign = tr["callsign_or_name"] or tr["target_id"]
+        remarks = f"[Airwave {source}] {tr['target_id']}"
+        events.append(
+            _build_cot_event(
+                uid=f"airwave-tel-{tr['client_uuid']}",
+                cot_type=_map_cot_type(source),
+                observed_utc=tr["observed_utc"],
+                stale_seconds=tel_stale,
+                lat=float(tr["lat"]),
+                lon=float(tr["lon"]),
+                alt_m=float(tr["alt_m"]) if tr["alt_m"] is not None else 0.0,
+                heading_deg=float(tr["heading_deg"]) if tr["heading_deg"] is not None else None,
+                speed_mps=float(tr["speed_mps"]) if tr["speed_mps"] is not None else None,
+                callsign=callsign,
+                remarks=remarks,
+            )
+        )
+
+    xml_lines = ['<?xml version="1.0" encoding="UTF-8"?>', "<events>"]
+    xml_lines.extend(f"  {ev}" for ev in events)
+    xml_lines.append("</events>")
+    return Response(content="\n".join(xml_lines), media_type="application/xml")
+

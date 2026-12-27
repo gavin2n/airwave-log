@@ -1,5 +1,7 @@
 package com.airwavelog.sync
 
+import android.content.Context
+import android.net.wifi.WifiManager
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -19,7 +21,8 @@ import java.util.Locale
 class CotPublisher(
     @Volatile var host: String = DEFAULT_MULTICAST_HOST,
     @Volatile var port: Int = DEFAULT_MULTICAST_PORT,
-    @Volatile var enabled: Boolean = false
+    @Volatile var enabled: Boolean = false,
+    private val appContext: Context? = null
 ) {
     companion object {
         const val DEFAULT_MULTICAST_HOST = "239.2.3.1"
@@ -108,9 +111,16 @@ class CotPublisher(
         val addr = InetAddress.getByName(host.trim().ifBlank { DEFAULT_MULTICAST_HOST })
         val packet = DatagramPacket(bytes, bytes.size, addr, targetPort)
         if (addr.isMulticastAddress) {
-            MulticastSocket().use { sock ->
-                sock.timeToLive = 4
-                sock.send(packet)
+            val wifi = appContext?.applicationContext?.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val lock = wifi?.createMulticastLock("airwave-cot")?.apply { setReferenceCounted(false) }
+            try {
+                runCatching { lock?.acquire() }
+                MulticastSocket().use { sock ->
+                    sock.timeToLive = 4
+                    sock.send(packet)
+                }
+            } finally {
+                runCatching { if (lock?.isHeld == true) lock.release() }
             }
         } else {
             DatagramSocket().use { sock ->

@@ -20,4 +20,5 @@ dependencies {
     implementation(libs.androidx.work.runtime.ktx)
     api(libs.okhttp)
     implementation(libs.kotlinx.coroutines.android)
+    testImplementation(libs.junit4)
 }

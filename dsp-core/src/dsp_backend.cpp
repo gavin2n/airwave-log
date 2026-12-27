@@ -37,10 +37,11 @@ std::vector<float> BuiltinDemodAdapter::process(const std::vector<std::complex<f
 }
 
 std::vector<AdsbMessage> BuiltinAdsbAdapter::decode_iq_stream(
-    const std::vector<std::complex<float>>& iq_2msps,
+    const std::vector<std::complex<float>>& iq,
     double ref_lat,
-    double ref_lon) {
-    const auto frames = AdsbDecoder::detect_preambles_iq(iq_2msps);
+    double ref_lon,
+    uint32_t sample_rate_hz) {
+    const auto frames = AdsbDecoder::detect_preambles_iq(iq, sample_rate_hz);
     std::vector<AdsbMessage> out;
     out.reserve(frames.size());
     for (const auto& fr : frames) {
@@ -167,6 +168,10 @@ private:
 
 #ifdef AIRWAVE_HAS_RUST_RF
 
+static_assert(sizeof(AirwaveRsAdsbMsg) == 64, "AirwaveRsAdsbMsg ABI mismatch");
+static_assert(sizeof(AirwaveRsAisReport) == 40, "AirwaveRsAisReport ABI mismatch");
+static_assert(sizeof(AirwaveRsAprsPacket) == 312, "AirwaveRsAprsPacket ABI mismatch");
+
 namespace {
 
 class RustAdsbAdapter final : public IAdsbDecoderBackend {
@@ -174,19 +179,27 @@ public:
     std::string_view backend_name() const override { return "rust-rf"; }
 
     std::vector<AdsbMessage> decode_iq_stream(
-        const std::vector<std::complex<float>>& iq_2msps,
+        const std::vector<std::complex<float>>& iq,
         double ref_lat,
-        double ref_lon) override {
-        if (iq_2msps.empty()) return {};
-        std::vector<float> interleaved(iq_2msps.size() * 2);
-        for (std::size_t i = 0; i < iq_2msps.size(); ++i) {
-            interleaved[i * 2] = iq_2msps[i].real();
-            interleaved[i * 2 + 1] = iq_2msps[i].imag();
+        double ref_lon,
+        uint32_t sample_rate_hz) override {
+        if (iq.empty()) return {};
+        std::vector<std::complex<float>> resampled;
+        const std::vector<std::complex<float>>* src = &iq;
+        if (sample_rate_hz != 0 && sample_rate_hz != 2000000) {
+            resampled = AdsbDecoder::resample_iq_to_2msps(iq, sample_rate_hz);
+            src = &resampled;
+        }
+        if (src->empty()) return {};
+        std::vector<float> interleaved(src->size() * 2);
+        for (std::size_t i = 0; i < src->size(); ++i) {
+            interleaved[i * 2] = (*src)[i].real();
+            interleaved[i * 2 + 1] = (*src)[i].imag();
         }
         constexpr std::size_t kMaxMsgs = 64;
         std::vector<AirwaveRsAdsbMsg> raw(kMaxMsgs);
         const std::size_t count = airwave_rs_decode_adsb_iq(
-            interleaved.data(), iq_2msps.size(), ref_lat, ref_lon, raw.data(), kMaxMsgs);
+            interleaved.data(), src->size(), ref_lat, ref_lon, raw.data(), kMaxMsgs);
         std::vector<AdsbMessage> out;
         out.reserve(count);
         for (std::size_t i = 0; i < count; ++i) {
@@ -198,6 +211,13 @@ public:
             if (raw[i].has_position) {
                 m.lat = raw[i].lat;
                 m.lon = raw[i].lon;
+            }
+            if (raw[i].has_velocity) {
+                m.groundspeed_kt = raw[i].groundspeed_kt;
+                m.heading_deg = raw[i].heading_deg;
+                if (raw[i].vertical_rate_fpm != 0) {
+                    m.vertical_rate_fpm = raw[i].vertical_rate_fpm;
+                }
             }
             out.push_back(std::move(m));
         }

@@ -81,6 +81,21 @@ public sealed class RdioCallUploadResponse
     [JsonPropertyName("audio_bytes")] public long AudioBytes { get; set; }
 }
 
+public sealed class ChirpImportItemDto
+{
+    [JsonPropertyName("label")] public string Label { get; set; } = "";
+    [JsonPropertyName("freq_hz")] public long FreqHz { get; set; }
+    [JsonPropertyName("modulation")] public string Modulation { get; set; } = "NFM";
+    [JsonPropertyName("bandwidth_hz")] public long BandwidthHz { get; set; } = 12500;
+    [JsonPropertyName("comment")] public string Comment { get; set; } = "";
+}
+
+public sealed class ChirpImportResponse
+{
+    [JsonPropertyName("parsed")] public int Parsed { get; set; }
+    [JsonPropertyName("items")] public List<ChirpImportItemDto> Items { get; set; } = [];
+}
+
 [JsonSerializable(typeof(List<PresetDto>))]
 [JsonSerializable(typeof(PresetsListResponse))]
 [JsonSerializable(typeof(AisIngestRequest))]
@@ -89,6 +104,8 @@ public sealed class RdioCallUploadResponse
 [JsonSerializable(typeof(CampDiffRequest))]
 [JsonSerializable(typeof(CampDiffResponse))]
 [JsonSerializable(typeof(RdioCallUploadResponse))]
+[JsonSerializable(typeof(ChirpImportItemDto))]
+[JsonSerializable(typeof(ChirpImportResponse))]
 [JsonSerializable(typeof(JsonElement))]
 public partial class ExtraJsonContext : JsonSerializerContext;
 
@@ -313,6 +330,109 @@ internal static class SidecarParsers
             sb.AppendLine($"{loc++},{name},{p.FreqHz / 1_000_000.0:F6},,0.000000,{tone},{rTone},{rTone},023,NN,{mode},6.25,,{comment}");
         }
         return sb.ToString();
+    }
+
+    private static List<string> ParseCsvLine(string line)
+    {
+        var fields = new List<string>();
+        var sb = new StringBuilder();
+        var inQuotes = false;
+        for (var i = 0; i < line.Length; i++)
+        {
+            var ch = line[i];
+            if (inQuotes)
+            {
+                if (ch == '"')
+                {
+                    if (i + 1 < line.Length && line[i + 1] == '"')
+                    {
+                        sb.Append('"');
+                        i++;
+                    }
+                    else
+                    {
+                        inQuotes = false;
+                    }
+                }
+                else
+                {
+                    sb.Append(ch);
+                }
+            }
+            else if (ch == '"' && sb.Length == 0)
+            {
+                inQuotes = true;
+            }
+            else if (ch == ',')
+            {
+                fields.Add(sb.ToString());
+                sb.Clear();
+            }
+            else
+            {
+                sb.Append(ch);
+            }
+        }
+        fields.Add(sb.ToString());
+        return fields;
+    }
+
+    public static ChirpImportResponse ParseChirpCsv(string raw)
+    {
+        var items = new List<ChirpImportItemDto>();
+        if (string.IsNullOrWhiteSpace(raw)) return new ChirpImportResponse();
+        var lines = raw.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        var headers = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var startIdx = 0;
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (string.IsNullOrWhiteSpace(lines[i])) continue;
+            var cols = ParseCsvLine(lines[i]);
+            for (var c = 0; c < cols.Count; c++)
+            {
+                var key = cols[c].Trim();
+                if (!string.IsNullOrEmpty(key) && !headers.ContainsKey(key))
+                    headers[key] = c;
+            }
+            startIdx = i + 1;
+            break;
+        }
+        if (!headers.TryGetValue("Frequency", out var freqIdx))
+            return new ChirpImportResponse();
+
+        headers.TryGetValue("Name", out var nameIdx);
+        var hasName = headers.ContainsKey("Name");
+        headers.TryGetValue("Mode", out var modeIdx);
+        var hasMode = headers.ContainsKey("Mode");
+        headers.TryGetValue("Comment", out var commentIdx);
+        var hasComment = headers.ContainsKey("Comment");
+
+        for (var i = startIdx; i < lines.Length; i++)
+        {
+            if (string.IsNullOrWhiteSpace(lines[i])) continue;
+            var cols = ParseCsvLine(lines[i]);
+            if (freqIdx >= cols.Count) continue;
+            var freqStr = cols[freqIdx].Trim();
+            if (!double.TryParse(freqStr, NumberStyles.Float, CultureInfo.InvariantCulture, out var mhz) ||
+                !double.IsFinite(mhz) || mhz <= 0)
+                continue;
+            var freqHz = (long)Math.Round(mhz * 1_000_000.0);
+            var mode = hasMode && modeIdx < cols.Count ? cols[modeIdx].Trim().ToUpperInvariant() : "NFM";
+            if (mode is not ("AM" or "NFM" or "WFM")) mode = "NFM";
+            var label = hasName && nameIdx < cols.Count ? cols[nameIdx].Trim() : "";
+            if (string.IsNullOrEmpty(label))
+                label = $"{(freqHz / 1_000_000.0).ToString("F3", CultureInfo.InvariantCulture)} MHz";
+            var comment = hasComment && commentIdx < cols.Count ? cols[commentIdx].Trim() : "";
+            items.Add(new ChirpImportItemDto
+            {
+                Label = label,
+                FreqHz = freqHz,
+                Modulation = mode,
+                BandwidthHz = mode == "AM" ? 25000 : 12500,
+                Comment = comment
+            });
+        }
+        return new ChirpImportResponse { Parsed = items.Count, Items = items };
     }
 
     public static CampDiffResponse ComputeCampDiff(CampDiffRequest req)

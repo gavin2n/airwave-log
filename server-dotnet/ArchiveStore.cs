@@ -26,7 +26,15 @@ internal sealed class ArchiveStore : IDisposable
 
     private void InitSchema()
     {
-        _db.WithLock(db => db.Exec("""
+        _db.WithLock(db =>
+        {
+            long version = 0;
+            using (var vst = db.Prepare("PRAGMA user_version;"))
+            {
+                if (vst.StepRow()) version = vst.GetInt(0);
+            }
+            if (version >= 1) return;
+            db.Exec("""
             CREATE TABLE IF NOT EXISTS devices (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -155,7 +163,9 @@ internal sealed class ArchiveStore : IDisposable
             CREATE INDEX IF NOT EXISTS idx_tel_obs_latlon ON telemetry_points(observed_utc, lat, lon);
             CREATE INDEX IF NOT EXISTS idx_tel_source ON telemetry_points(source);
             CREATE INDEX IF NOT EXISTS idx_track_trip_obs ON track_points(trip_id, observed_utc);
-            """));
+            PRAGMA user_version = 1;
+            """);
+        });
     }
 
     private static long Count(SqliteDb db, string table)
@@ -534,7 +544,8 @@ internal sealed class ArchiveStore : IDisposable
 
     private static (string FromSql, string WhereSql, List<object> Params) BuildFilter(
         string? q, double? minLat, double? maxLat, double? minLon, double? maxLon,
-        string? startUtc, string? endUtc, string? band, string? mode, string? urgency, string? tripId, bool? starred)
+        string? startUtc, string? endUtc, string? band, string? mode, string? urgency, string? tripId, bool? starred,
+        long? minFreqHz = null, long? maxFreqHz = null)
     {
         var clauses = new List<string>();
         var prms = new List<object>();
@@ -550,6 +561,8 @@ internal sealed class ArchiveStore : IDisposable
         if (maxLon.HasValue) { clauses.Add("t.lon <= ?"); prms.Add(maxLon.Value); }
         if (!string.IsNullOrEmpty(startUtc)) { clauses.Add("t.started_utc >= ?"); prms.Add(startUtc); }
         if (!string.IsNullOrEmpty(endUtc)) { clauses.Add("t.started_utc <= ?"); prms.Add(endUtc); }
+        if (minFreqHz.HasValue) { clauses.Add("t.freq_hz >= ?"); prms.Add(minFreqHz.Value); }
+        if (maxFreqHz.HasValue) { clauses.Add("t.freq_hz <= ?"); prms.Add(maxFreqHz.Value); }
         if (!string.IsNullOrEmpty(band) && !band.Equals("ALL", StringComparison.OrdinalIgnoreCase)) { clauses.Add("UPPER(t.band)=?"); prms.Add(band.ToUpperInvariant()); }
         if (!string.IsNullOrEmpty(mode) && !mode.Equals("ALL", StringComparison.OrdinalIgnoreCase)) { clauses.Add("UPPER(t.mode)=?"); prms.Add(mode.ToUpperInvariant()); }
         if (!string.IsNullOrEmpty(urgency) && !urgency.Equals("ALL", StringComparison.OrdinalIgnoreCase)) { clauses.Add("UPPER(t.urgency)=?"); prms.Add(urgency.ToUpperInvariant()); }
@@ -577,10 +590,13 @@ internal sealed class ArchiveStore : IDisposable
     public TransmissionListResponse ListTransmissions(
         string? q, double? minLat, double? maxLat, double? minLon, double? maxLon,
         string? startUtc, string? endUtc, string? band, string? mode, string? urgency,
-        string? tripId, bool? starred, int limit = 200, int offset = 0) =>
+        string? tripId, bool? starred, int limit = 200, int offset = 0,
+        long? minFreqHz = null, long? maxFreqHz = null) =>
         _db.WithLock(db =>
         {
-            var (fromSql, whereSql, prms) = BuildFilter(q, minLat, maxLat, minLon, maxLon, startUtc, endUtc, band, mode, urgency, tripId, starred);
+            var (fromSql, whereSql, prms) = BuildFilter(
+                q, minLat, maxLat, minLon, maxLon, startUtc, endUtc, band, mode, urgency, tripId, starred,
+                minFreqHz, maxFreqHz);
             long total;
             using (var cnt = db.Prepare($"SELECT COUNT(*) {fromSql}{whereSql}"))
             {
@@ -794,7 +810,9 @@ internal sealed class ArchiveStore : IDisposable
         return new DeleteResponse { DeletedId = id, RemovedAudioFiles = removed };
     }
 
-    public TelemetryListResponse ListTelemetry(string? tripId, string? source, string? startUtc, string? endUtc, int limit = 500) =>
+    public TelemetryListResponse ListTelemetry(
+        string? tripId, string? source, string? startUtc, string? endUtc, int limit = 500,
+        double? minLat = null, double? maxLat = null, double? minLon = null, double? maxLon = null) =>
         _db.WithLock(db =>
         {
             var clauses = new List<string>();
@@ -803,6 +821,10 @@ internal sealed class ArchiveStore : IDisposable
             if (!string.IsNullOrEmpty(source) && !source.Equals("ALL", StringComparison.OrdinalIgnoreCase)) { clauses.Add("UPPER(source)=?"); prms.Add(source.ToUpperInvariant()); }
             if (!string.IsNullOrEmpty(startUtc)) { clauses.Add("observed_utc >= ?"); prms.Add(startUtc); }
             if (!string.IsNullOrEmpty(endUtc)) { clauses.Add("observed_utc <= ?"); prms.Add(endUtc); }
+            if (minLat.HasValue) { clauses.Add("lat >= ?"); prms.Add(minLat.Value); }
+            if (maxLat.HasValue) { clauses.Add("lat <= ?"); prms.Add(maxLat.Value); }
+            if (minLon.HasValue) { clauses.Add("lon >= ?"); prms.Add(minLon.Value); }
+            if (maxLon.HasValue) { clauses.Add("lon <= ?"); prms.Add(maxLon.Value); }
             var where = clauses.Count > 0 ? " WHERE " + string.Join(" AND ", clauses) : "";
             var items = new List<TelemetryDto>();
             using var st = db.Prepare($"SELECT id,client_uuid,device_id,trip_id,source,target_id,callsign_or_name,observed_utc,lat,lon,alt_m,heading_deg,speed_mps,metadata_json FROM telemetry_points{where} ORDER BY observed_utc DESC LIMIT ?");

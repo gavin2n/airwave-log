@@ -103,6 +103,9 @@ interface PresetDao {
 
     @Query("UPDATE channel_presets SET lockedOut = :locked WHERE id = :id")
     suspend fun setLockout(id: String, locked: Boolean)
+
+    @Query("UPDATE channel_presets SET lockedOut = :locked WHERE freqHz = :freqHz")
+    suspend fun setLockoutByFreq(freqHz: Long, locked: Boolean): Int
 }
 
 @Database(
@@ -116,7 +119,7 @@ interface PresetDao {
         RfiMaskEntity::class
     ],
     version = 1,
-    exportSchema = false
+    exportSchema = true
 )
 abstract class AirwaveDatabase : RoomDatabase() {
     abstract fun transmissionDao(): TransmissionDao

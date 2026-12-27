@@ -11,6 +11,9 @@ pub struct AdsbMessage {
     pub altitude_ft: Option<i32>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
+    pub groundspeed_kt: Option<f64>,
+    pub heading_deg: Option<f64>,
+    pub vertical_rate_fpm: Option<i32>,
 }
 
 /// Mode-S CRC-24 using generator polynomial 0xFFF409.
@@ -102,7 +105,7 @@ fn decode_altitude_ft(alt_code: u16) -> Option<i32> {
 
 pub fn decode_df17(frame: &[u8; 14], ref_lat: f64, ref_lon: f64) -> Option<AdsbMessage> {
     let df = (frame[0] >> 3) & 0x1F;
-    if df != 17 || !verify_crc24(frame) {
+    if (df != 17 && df != 18) || !verify_crc24(frame) {
         return None;
     }
     let icao = ((frame[1] as u32) << 16) | ((frame[2] as u32) << 8) | (frame[3] as u32);
@@ -116,6 +119,9 @@ pub fn decode_df17(frame: &[u8; 14], ref_lat: f64, ref_lon: f64) -> Option<AdsbM
         altitude_ft: None,
         lat: None,
         lon: None,
+        groundspeed_kt: None,
+        heading_deg: None,
+        vertical_rate_fpm: None,
     };
 
     if (1..=4).contains(&tc) {
@@ -145,6 +151,30 @@ pub fn decode_df17(frame: &[u8; 14], ref_lat: f64, ref_lon: f64) -> Option<AdsbM
         if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
             msg.lat = Some(lat);
             msg.lon = Some(lon);
+        }
+    } else if tc == 19 {
+        let subtype = me[0] & 0x07;
+        if subtype == 1 || subtype == 2 {
+            let ew_dir = (me[1] >> 2) & 0x01;
+            let ew_vel = (((me[1] as i32) & 0x03) << 8) | (me[2] as i32);
+            let ns_dir = (me[3] >> 7) & 0x01;
+            let ns_vel = (((me[3] as i32) & 0x7F) << 3) | (((me[4] as i32) >> 5) & 0x07);
+            if ew_vel > 0 && ns_vel > 0 {
+                let scale = if subtype == 2 { 4 } else { 1 };
+                let v_ew = (if ew_dir != 0 { -1.0 } else { 1.0 }) * ((ew_vel - 1) * scale) as f64;
+                let v_ns = (if ns_dir != 0 { -1.0 } else { 1.0 }) * ((ns_vel - 1) * scale) as f64;
+                msg.groundspeed_kt = Some(v_ew.hypot(v_ns));
+                let mut hdg = v_ew.atan2(v_ns).to_degrees();
+                if hdg < 0.0 {
+                    hdg += 360.0;
+                }
+                msg.heading_deg = Some(hdg);
+            }
+            let vr_sign = (me[4] >> 3) & 0x01;
+            let vr_raw = (((me[4] as i32) & 0x07) << 6) | (((me[5] as i32) >> 2) & 0x3F);
+            if vr_raw > 0 {
+                msg.vertical_rate_fpm = Some((if vr_sign != 0 { -1 } else { 1 }) * (vr_raw - 1) * 64);
+            }
         }
     }
 

@@ -86,10 +86,18 @@ public:
                                uint32_t iq_sample_rate_hz);
 
 private:
+    void configure_filters(uint32_t iq_sample_rate_hz);
+
     uint64_t target_freq_hz_;
     Modulation mod_;
     uint32_t channel_bw_hz_;
     uint32_t audio_rate_hz_;
+
+    uint32_t configured_iq_rate_hz_ = 0;
+    uint32_t stage1_decim_ = 1;
+    uint32_t stage2_decim_ = 1;
+    float if_rate_hz_ = 0.0f;
+    float out_rate_hz_ = 0.0f;
 
     double nco_phase_ = 0.0;
     std::complex<float> prev_demod_{1.0f, 0.0f};
@@ -99,9 +107,18 @@ private:
     float agc_gain_ = 1.0f;
     float last_rssi_db_ = -120.0f;
 
-    // Two-stage simple boxcar/FIR decimation accumulator.
+    // Two-stage decimator: stage-1 complex boxcar -> IF rate, 31-tap Hamming-sinc FIR -> stage-2 decimation.
     std::complex<double> accum_{0.0, 0.0};
     uint32_t accum_count_ = 0;
+    uint32_t stage2_count_ = 0;
+
+    std::vector<float> iq_fir_taps_;
+    std::vector<std::complex<float>> iq_fir_delay_;
+    std::size_t iq_fir_pos_ = 0;
+
+    std::vector<float> audio_fir_taps_;
+    std::vector<float> audio_fir_delay_;
+    std::size_t audio_fir_pos_ = 0;
 };
 
 }  // namespace airwavelog

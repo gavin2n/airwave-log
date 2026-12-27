@@ -71,6 +71,9 @@ jobs:
           CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$NDK_BIN/x86_64-linux-android29-clang" \
           CARGO_TARGET_X86_64_LINUX_ANDROID_AR="$NDK_BIN/llvm-ar" \
             cargo build --release --manifest-path rf-decoders-rs/Cargo.toml --target x86_64-linux-android
+      - name: Run Android JVM unit tests
+        working-directory: android
+        run: gradle :ai-pipeline:testDebugUnitTest :sync:testDebugUnitTest --no-daemon
       - name: Assemble debug APK
         working-directory: android
         run: |
@@ -196,6 +199,8 @@ jobs:
             -c Release -r linux-x64 -p:PublishAot=true -o out-aot
           ls -lh out-aot/airwave-server-dotnet
           file out-aot/airwave-server-dotnet
+      - name: Run .NET server contract and security test suite
+        run: AIRWAVE_DOTNET_BIN="$PWD/out-aot/airwave-server-dotnet" python -u -m unittest tools/test_dotnet_server.py -v
       - name: Build C++20 DSP probe
         run: |
           cmake -S dsp-core -B dsp-core/build -DBUILD_TESTING=ON

@@ -44,9 +44,10 @@ public:
     virtual ~IAdsbDecoderBackend() = default;
     virtual std::string_view backend_name() const = 0;
     virtual std::vector<AdsbMessage> decode_iq_stream(
-        const std::vector<std::complex<float>>& iq_2msps,
+        const std::vector<std::complex<float>>& iq,
         double ref_lat = 51.1,
-        double ref_lon = 1.3) = 0;
+        double ref_lon = 1.3,
+        uint32_t sample_rate_hz = 2000000) = 0;
 };
 
 // ---- Built-in Adapters (wrap Airwave Log's zero-dep C++20 implementations) ----
@@ -87,9 +88,10 @@ class BuiltinAdsbAdapter final : public IAdsbDecoderBackend {
 public:
     std::string_view backend_name() const override { return "builtin"; }
     std::vector<AdsbMessage> decode_iq_stream(
-        const std::vector<std::complex<float>>& iq_2msps,
+        const std::vector<std::complex<float>>& iq,
         double ref_lat = 51.1,
-        double ref_lon = 1.3) override;
+        double ref_lon = 1.3,
+        uint32_t sample_rate_hz = 2000000) override;
 };
 
 // ---- Factory & Runtime Capability Inspection ----

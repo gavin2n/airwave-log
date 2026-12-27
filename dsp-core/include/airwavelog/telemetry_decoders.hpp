@@ -35,10 +35,16 @@ public:
                                                   double ref_lat = 51.1,
                                                   double ref_lon = 1.3);
 
-    // Scans 2 MSPS IQ magnitude stream for Mode-S preambles (0, 1.0, 3.5, 4.5 us)
-    // and extracts CRC-valid DF17 frames.
+    // Linearly resamples complex IQ to 2.0 MSPS (zero-copy when sample_rate_hz == 2000000).
+    static std::vector<std::complex<float>> resample_iq_to_2msps(
+        const std::vector<std::complex<float>>& iq,
+        uint32_t sample_rate_hz);
+
+    // Scans IQ magnitude stream (resampled to 2.0 MSPS if needed) for Mode-S preambles (0, 1.0, 3.5, 4.5 us)
+    // and extracts CRC-valid DF17/DF18 frames.
     static std::vector<std::array<uint8_t, 14>> detect_preambles_iq(
-        const std::vector<std::complex<float>>& iq_2msps);
+        const std::vector<std::complex<float>>& iq,
+        uint32_t sample_rate_hz = 2000000);
 
     // Helper: format 24-bit ICAO address as 6-digit uppercase hex string.
     static std::string format_icao(uint32_t icao);

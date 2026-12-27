@@ -604,6 +604,105 @@ void test_dsp_backend_abstractions() {
           "Active ADS-B backend failed to decode KLM1023");
 }
 
+void test_vfo_wfm_and_adjacent_rejection() {
+    constexpr uint32_t kIqRate = 1024000;
+    constexpr uint32_t kAudioRate = 16000;
+    constexpr uint64_t kCenter = 98000000;
+    constexpr double kDevHz = 50000.0;
+    constexpr double kToneHz = 1000.0;
+    constexpr std::size_t kSamples = 102400;  // 100 ms
+
+    std::vector<std::complex<float>> iq(kSamples);
+    double fm_phase = 0.0;
+    for (std::size_t i = 0; i < kSamples; ++i) {
+        const double t = static_cast<double>(i) / kIqRate;
+        const double inst_freq = kDevHz * std::sin(2.0 * std::numbers::pi * kToneHz * t);
+        fm_phase += 2.0 * std::numbers::pi * inst_freq / kIqRate;
+        iq[i] = {0.5f * static_cast<float>(std::cos(fm_phase)),
+                 0.5f * static_cast<float>(std::sin(fm_phase))};
+    }
+
+    VfoChannel wfm(kCenter, Modulation::WFM, 200000, kAudioRate);
+    auto audio = wfm.process(iq, kCenter, kIqRate);
+    CHECK(audio.size() >= 1500, "Expected ~1600 WFM audio samples");
+    const double e_1k = measure_tone_energy(audio, kAudioRate, 1000.0);
+    const double e_3k = measure_tone_energy(audio, kAudioRate, 3000.0);
+    CHECK(e_1k > e_3k * 4.0, "WFM demod should recover 1 kHz modulation cleanly");
+
+    // Adjacent-channel interferer at +25 kHz outside a 12.5 kHz NFM channel must be strongly attenuated.
+    std::vector<std::complex<float>> adj(kSamples);
+    for (std::size_t i = 0; i < kSamples; ++i) {
+        const double t = static_cast<double>(i) / kIqRate;
+        const double ang = 2.0 * std::numbers::pi * 25000.0 * t;
+        adj[i] = {0.5f * static_cast<float>(std::cos(ang)),
+                  0.5f * static_cast<float>(std::sin(ang))};
+    }
+    VfoChannel nfm_on(156800000, Modulation::NFM, 12500, kAudioRate);
+    (void)nfm_on.process(adj, 156800000, kIqRate);
+    CHECK(nfm_on.last_rssi_db() < -20.0f, "FIR channel filter should reject +25 kHz adjacent carrier");
+}
+
+void test_adsb_resample_from_2048k() {
+    const std::array<uint8_t, 14> klm = {
+        0x8D, 0x48, 0x40, 0xD6, 0x20, 0x2C, 0xC3, 0x71, 0xC3, 0x2C, 0xE0, 0x57, 0x60, 0x98};
+    // Synthesize frame directly at 2.048 MSPS using zero-order pulse shaping.
+    constexpr double kSrcRate = 2048000.0;
+    constexpr std::size_t kLen = 1024;
+    std::vector<std::complex<float>> iq(kLen, {0.0f, 0.0f});
+    const double t0 = 50.0e-6;
+    auto pulse = [&](double start_us, double dur_us) {
+        const double t_start = t0 + start_us * 1e-6;
+        const double t_end = t_start + dur_us * 1e-6;
+        for (std::size_t i = 0; i < kLen; ++i) {
+            const double t = (static_cast<double>(i) + 0.5) / kSrcRate;
+            if (t >= t_start && t < t_end) {
+                iq[i] = {0.85f, 0.0f};
+            }
+        }
+    };
+    pulse(0.0, 0.5);
+    pulse(1.0, 0.5);
+    pulse(3.5, 0.5);
+    pulse(4.5, 0.5);
+    for (std::size_t b = 0; b < 112; ++b) {
+        const uint8_t bit = (klm[b / 8] >> (7 - (b % 8))) & 1;
+        pulse(8.0 + static_cast<double>(b) + (bit ? 0.0 : 0.5), 0.5);
+    }
+
+    auto adsb = make_adsb_backend("auto");
+    const auto msgs = adsb->decode_iq_stream(iq, 52.25, 3.9, 2048000);
+    CHECK(msgs.size() == 1 && msgs[0].icao == 0x4840D6 && msgs[0].callsign == "KLM1023",
+          "Resampled 2.048 MSPS ADS-B decode should recover KLM1023");
+}
+
+void test_pipeline_carrier_squelch_and_buzz_slice() {
+    ParkWindow win;
+    win.center_freq_hz = 156500000;
+    win.sample_rate_hz = 1024000;
+    win.usable_bw_hz = 900000;
+    win.channels = {{"fm-ch", 156500000, Modulation::NFM, 12500, true, "FM Ch"}};
+
+    VoicePipelineConfig cfg;
+    cfg.audio_rate_hz = 16000;
+    cfg.squelch_rms_threshold = 0.01f;
+    cfg.carrier_squelch_db = -30.0f;
+    cfg.pre_roll_ms = 200;
+    cfg.hangover_ms = 100;
+    cfg.min_utterance_ms = 150;
+    cfg.skip_digital_buzz = true;
+
+    VoicePipeline pipe(win, cfg);
+    IqBlock weak;
+    weak.center_freq_hz = win.center_freq_hz;
+    weak.sample_rate_hz = win.sample_rate_hz;
+    weak.samples.assign(204800, {0.005f, -0.005f});  // ~ -43 dBFS < -30 dB carrier squelch
+    std::vector<CapturedUtterance> captured;
+    auto cb = [&](const CapturedUtterance& u) { captured.push_back(u); };
+    pipe.process_iq_block(weak, cb);
+    pipe.flush(cb);
+    CHECK(captured.empty(), "Weak signal below carrier_squelch_db must not open squelch");
+}
+
 }  // namespace
 
 int main() {
@@ -626,9 +725,12 @@ int main() {
     test_tpms_ook_burst_detector();
     test_file_iq_source_looping();
     test_dsp_backend_abstractions();
+    test_vfo_wfm_and_adjacent_rejection();
+    test_adsb_resample_from_2048k();
+    test_pipeline_carrier_squelch_and_buzz_slice();
 
     if (g_failures == 0) {
-        std::cout << "All 19 airwave_dsp_core tests passed.\n";
+        std::cout << "All 22 airwave_dsp_core tests passed.\n";
         return EXIT_SUCCESS;
     }
     std::cerr << g_failures << " test(s) failed.\n";

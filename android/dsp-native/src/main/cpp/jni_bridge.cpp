@@ -43,15 +43,16 @@ struct EngineHandle {
     std::mutex io_mu;
     std::mutex dsp_mu;
 
-    airwavelog::FftEngine fft{1024};
+    std::unique_ptr<airwavelog::IFftBackend> fft = airwavelog::make_fft_backend(1024, "auto");
     airwavelog::RfiSpurMask rfi_mask{8.0f};
     airwavelog::CloseCallDetector close_call{12.0f, 2};
     airwavelog::AdcOverloadMonitor overload{0.98f, 0.005f};
     airwavelog::BandpassFilter300_3000 voice_bp{16000.0f};
-    std::unique_ptr<airwavelog::VfoChannel> vfo;
+    std::unique_ptr<airwavelog::IDemodBackend> vfo;
     uint64_t vfo_target_hz = 0;
     airwavelog::Modulation vfo_mod = airwavelog::Modulation::NFM;
     uint32_t vfo_bw_hz = 0;
+    uint32_t last_sample_rate_hz = 2000000;
     std::unique_ptr<airwavelog::IAdsbDecoderBackend> adsb = airwavelog::make_adsb_backend("auto");
     std::shared_ptr<airwavelog::IqSource> source;
 
@@ -171,7 +172,7 @@ Java_com_airwavelog_dsp_NativeDspEngine_nativeReadSpectrumDbfs(
         std::size_t fft_n = 1024;
         {
             std::lock_guard<std::mutex> dlk(handle->dsp_mu);
-            fft_n = handle->fft.fft_size();
+            fft_n = handle->fft ? handle->fft->fft_size() : 1024;
         }
         {
             std::lock_guard<std::mutex> ilk(handle->io_mu);
@@ -181,8 +182,9 @@ Java_com_airwavelog_dsp_NativeDspEngine_nativeReadSpectrumDbfs(
         airwavelog::SpectrumFrame frame;
         {
             std::lock_guard<std::mutex> dlk(handle->dsp_mu);
+            if (!handle->fft) return nullptr;
             handle->overload.observe(block.samples);
-            frame = handle->fft.compute_spectrum(
+            frame = handle->fft->compute_spectrum(
                 block.samples, static_cast<uint64_t>(centerFreqHz), static_cast<uint32_t>(sampleRateHz));
         }
 
@@ -325,7 +327,12 @@ Java_com_airwavelog_dsp_NativeDspEngine_nativeSetSampleRate(
         auto* handle = reinterpret_cast<EngineHandle*>(ptr);
         if (!handle || rateHz <= 0) return JNI_FALSE;
         auto src = handle->get_source();
-        return (src && src->set_sample_rate(static_cast<uint32_t>(rateHz))) ? JNI_TRUE : JNI_FALSE;
+        const bool ok = src && src->set_sample_rate(static_cast<uint32_t>(rateHz));
+        if (ok) {
+            std::lock_guard<std::mutex> dlk(handle->dsp_mu);
+            handle->last_sample_rate_hz = static_cast<uint32_t>(rateHz);
+        }
+        return ok ? JNI_TRUE : JNI_FALSE;
     } catch (...) {
         return JNI_FALSE;
     }
@@ -374,7 +381,8 @@ Java_com_airwavelog_dsp_NativeDspEngine_nativeDetectAdsbCallsign(
         {
             std::lock_guard<std::mutex> dlk(handle->dsp_mu);
             if (!handle->adsb) return nullptr;
-            const auto msgs = handle->adsb->decode_iq_stream(block.samples);
+            const uint32_t rate = handle->last_sample_rate_hz > 0 ? handle->last_sample_rate_hz : 2000000U;
+            const auto msgs = handle->adsb->decode_iq_stream(block.samples, 51.1, 1.3, rate);
             for (const auto& msg : msgs) {
                 if (!msg.callsign.empty()) {
                     found = airwavelog::AdsbDecoder::format_icao(msg.icao) + " " + msg.callsign;
@@ -421,7 +429,7 @@ Java_com_airwavelog_dsp_NativeDspEngine_nativeDemodulateAudio(
             std::lock_guard<std::mutex> dlk(handle->dsp_mu);
             if (!handle->vfo || handle->vfo_target_hz != target_u64 ||
                 handle->vfo_mod != mod || handle->vfo_bw_hz != bw_u32) {
-                handle->vfo = std::make_unique<airwavelog::VfoChannel>(target_u64, mod, bw_u32, 16000);
+                handle->vfo = airwavelog::make_demod_backend(target_u64, mod, bw_u32, 16000, "auto");
                 handle->vfo_target_hz = target_u64;
                 handle->vfo_mod = mod;
                 handle->vfo_bw_hz = bw_u32;

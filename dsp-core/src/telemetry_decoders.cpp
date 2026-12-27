@@ -3,8 +3,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <numbers>
 #include <regex>
+
+#ifdef AIRWAVE_HAS_RUST_RF
+#include "airwave_rf_rs.h"
+#endif
 
 namespace airwavelog {
 
@@ -43,6 +48,7 @@ int32_t decode_gillham_or_qbit_alt(uint16_t alt12) {
     return n * 25 - 1000;
 }
 
+#ifndef AIRWAVE_HAS_RUST_RF
 uint64_t read_bits_be(const std::vector<uint8_t>& bits, std::size_t start, std::size_t len) {
     uint64_t val = 0;
     for (std::size_t i = 0; i < len && (start + i) < bits.size(); ++i) {
@@ -94,6 +100,7 @@ double parse_aprs_lon(const std::string& field) {
     if (field[8] == 'W' || field[8] == 'w') val = -val;
     return val;
 }
+#endif
 
 }  // namespace
 
@@ -221,16 +228,46 @@ std::optional<AdsbMessage> AdsbDecoder::decode_df17(const std::array<uint8_t, 14
     return msg;
 }
 
+std::vector<std::complex<float>> AdsbDecoder::resample_iq_to_2msps(
+    const std::vector<std::complex<float>>& iq,
+    uint32_t sample_rate_hz) {
+    constexpr double kTargetRate = 2000000.0;
+    if (iq.empty() || sample_rate_hz == 0 || sample_rate_hz == 2000000) {
+        return iq;
+    }
+    const double step = static_cast<double>(sample_rate_hz) / kTargetRate;
+    const std::size_t out_len = static_cast<std::size_t>(
+        std::floor(static_cast<double>(iq.size() - 1) / step));
+    std::vector<std::complex<float>> out;
+    out.reserve(out_len + 1);
+    for (std::size_t k = 0; k < out_len; ++k) {
+        const double pos = static_cast<double>(k) * step;
+        const std::size_t idx = std::min(
+            iq.size() - 1,
+            static_cast<std::size_t>(std::max<long long>(0, std::llround(pos))));
+        out.push_back(iq[idx]);
+    }
+    return out;
+}
+
 std::vector<std::array<uint8_t, 14>> AdsbDecoder::detect_preambles_iq(
-    const std::vector<std::complex<float>>& iq_2msps) {
+    const std::vector<std::complex<float>>& iq,
+    uint32_t sample_rate_hz) {
     std::vector<std::array<uint8_t, 14>> found;
+    std::vector<std::complex<float>> resampled;
+    const std::vector<std::complex<float>>* src = &iq;
+    if (sample_rate_hz != 0 && sample_rate_hz != 2000000) {
+        resampled = resample_iq_to_2msps(iq, sample_rate_hz);
+        src = &resampled;
+    }
+
     // Preamble (16 samples = 8 us) + 112 bits (224 samples = 112 us) = 240 samples.
     constexpr std::size_t kFrameSamples = 16 + 224;
-    if (iq_2msps.size() < kFrameSamples) return found;
+    if (src->size() < kFrameSamples) return found;
 
-    std::vector<float> mag(iq_2msps.size());
-    for (std::size_t i = 0; i < iq_2msps.size(); ++i) {
-        mag[i] = std::abs(iq_2msps[i]);
+    std::vector<float> mag(src->size());
+    for (std::size_t i = 0; i < src->size(); ++i) {
+        mag[i] = std::abs((*src)[i]);
     }
 
     for (std::size_t i = 0; i + kFrameSamples <= mag.size(); ++i) {
@@ -283,6 +320,28 @@ std::vector<uint8_t> AprsDecoder::append_fcs(const std::vector<uint8_t>& body) {
 
 std::optional<AprsPacket> AprsDecoder::decode_ax25_frame(
     const std::vector<uint8_t>& frame_with_fcs) {
+#ifdef AIRWAVE_HAS_RUST_RF
+    AirwaveRsAprsPacket raw{};
+    if (!airwave_rs_decode_aprs_ax25(frame_with_fcs.data(), frame_with_fcs.size(), &raw)) {
+        return std::nullopt;
+    }
+    AprsPacket pkt;
+    pkt.dest_callsign.assign(raw.dest, strnlen(raw.dest, sizeof(raw.dest)));
+    pkt.source_callsign.assign(raw.source, strnlen(raw.source, sizeof(raw.source)));
+    const std::size_t n_digis = std::min<std::size_t>(raw.digi_count, 8);
+    pkt.digipeaters.reserve(n_digis);
+    for (std::size_t i = 0; i < n_digis; ++i) {
+        pkt.digipeaters.emplace_back(raw.digis[i], strnlen(raw.digis[i], sizeof(raw.digis[i])));
+    }
+    if (raw.has_position) {
+        pkt.lat = raw.lat;
+        pkt.lon = raw.lon;
+    }
+    pkt.symbol_table = static_cast<char>(raw.symbol_table);
+    pkt.symbol_code = static_cast<char>(raw.symbol_code);
+    pkt.comment.assign(raw.comment, strnlen(raw.comment, sizeof(raw.comment)));
+    return pkt;
+#else
     // Minimum AX.25 UI frame: 14 addr + 2 ctrl/pid + 2 FCS = 18 bytes.
     if (frame_with_fcs.size() < 18) return std::nullopt;
     const std::size_t body_len = frame_with_fcs.size() - 2;
@@ -324,10 +383,29 @@ std::optional<AprsPacket> AprsDecoder::decode_ax25_frame(
         pkt.comment = info;
     }
     return pkt;
+#endif
 }
 
 std::optional<AisReport> AisDecoder::decode_6bit_payload(const std::string& payload,
                                                          int fill_bits) {
+#ifdef AIRWAVE_HAS_RUST_RF
+    AirwaveRsAisReport raw{};
+    if (!airwave_rs_decode_ais_payload(
+            reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), fill_bits, &raw)) {
+        return std::nullopt;
+    }
+    AisReport rep;
+    rep.message_type = raw.message_type;
+    rep.mmsi = raw.mmsi;
+    rep.nav_status = raw.nav_status;
+    rep.sog_knots = raw.sog_knots;
+    rep.cog_deg = raw.cog_deg;
+    if (raw.has_position) {
+        rep.lat = raw.lat;
+        rep.lon = raw.lon;
+    }
+    return rep;
+#else
     if (payload.empty() || fill_bits < 0 || fill_bits > 5) return std::nullopt;
     std::vector<uint8_t> bits;
     bits.reserve(payload.size() * 6);
@@ -381,6 +459,7 @@ std::optional<AisReport> AisDecoder::decode_6bit_payload(const std::string& payl
     }
 
     return std::nullopt;
+#endif
 }
 
 std::string AisDecoder::encode_6bit_payload(const std::vector<uint8_t>& bits) {

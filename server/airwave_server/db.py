@@ -190,7 +190,11 @@ def connect_db() -> sqlite3.Connection:
 
 def init_db() -> None:
     with get_conn() as conn:
-        conn.executescript(SCHEMA_SQL)
+        row = conn.execute("PRAGMA user_version;").fetchone()
+        version = int(row[0]) if row else 0
+        if version < 1:
+            conn.executescript(SCHEMA_SQL)
+            conn.execute("PRAGMA user_version = 1;")
 
 
 @contextmanager

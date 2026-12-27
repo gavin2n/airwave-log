@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "airwavelog/demodulator.hpp"
+#include "airwavelog/dsp_backend.hpp"
 #include "airwavelog/fft_engine.hpp"
 #include "airwavelog/iq_source.hpp"
 #include "airwavelog/scanner.hpp"
@@ -27,6 +28,7 @@ struct CapturedUtterance {
 struct VoicePipelineConfig {
     uint32_t audio_rate_hz = 16000;
     float squelch_rms_threshold = 0.03f;
+    float carrier_squelch_db = -95.0f;
     uint32_t pre_roll_ms = 500;
     uint32_t hangover_ms = 350;
     uint32_t min_utterance_ms = 200;
@@ -50,16 +52,17 @@ public:
 private:
     struct ChannelSlot {
         ScanChannel channel;
-        VfoChannel vfo;
+        std::unique_ptr<IDemodBackend> demod;
         BandpassFilter300_3000 bandpass;
         PreRollAudioBuffer preroll;
         std::vector<float> active_pcm;
+        std::size_t preroll_len = 0;
         bool in_speech = false;
         std::size_t silent_samples = 0;
 
         ChannelSlot(const ScanChannel& ch, uint32_t audio_rate_hz, std::size_t preroll_samples)
             : channel(ch),
-              vfo(ch.freq_hz, ch.modulation, ch.bandwidth_hz, audio_rate_hz),
+              demod(make_demod_backend(ch.freq_hz, ch.modulation, ch.bandwidth_hz, audio_rate_hz, "auto")),
               bandpass(static_cast<float>(audio_rate_hz)),
               preroll(preroll_samples) {}
     };

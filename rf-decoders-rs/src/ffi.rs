@@ -4,6 +4,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
 use crate::adsb::{self, AdsbMessage};
+use crate::ais;
 use crate::aprs;
 
 #[repr(C)]
@@ -13,14 +14,78 @@ pub struct AirwaveRsAdsbMsg {
     pub type_code: u8,
     pub has_altitude: u8,
     pub has_position: u8,
-    pub _pad: u8,
+    pub has_velocity: u8,
     pub altitude_ft: i32,
+    pub vertical_rate_fpm: i32,
     pub lat: f64,
     pub lon: f64,
+    pub groundspeed_kt: f64,
+    pub heading_deg: f64,
     pub callsign: [u8; 10],
+    pub _pad: [u8; 6],
 }
 
-const _: () = assert!(std::mem::size_of::<AirwaveRsAdsbMsg>() == 48);
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct AirwaveRsAisReport {
+    pub message_type: u8,
+    pub nav_status: u8,
+    pub has_position: u8,
+    pub _pad: u8,
+    pub mmsi: u32,
+    pub sog_knots: f64,
+    pub cog_deg: f64,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct AirwaveRsAprsPacket {
+    pub has_position: u8,
+    pub symbol_table: u8,
+    pub symbol_code: u8,
+    pub digi_count: u8,
+    pub _pad: u32,
+    pub lat: f64,
+    pub lon: f64,
+    pub source: [u8; 16],
+    pub dest: [u8; 16],
+    pub digis: [[u8; 16]; 8],
+    pub comment: [u8; 128],
+}
+
+impl Default for AirwaveRsAprsPacket {
+    fn default() -> Self {
+        Self {
+            has_position: 0,
+            symbol_table: b'/',
+            symbol_code: b'>',
+            digi_count: 0,
+            _pad: 0,
+            lat: 0.0,
+            lon: 0.0,
+            source: [0u8; 16],
+            dest: [0u8; 16],
+            digis: [[0u8; 16]; 8],
+            comment: [0u8; 128],
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<AirwaveRsAdsbMsg>() == 64);
+const _: () = assert!(std::mem::size_of::<AirwaveRsAisReport>() == 40);
+const _: () = assert!(std::mem::size_of::<AirwaveRsAprsPacket>() == 312);
+
+fn copy_c_str(dst: &mut [u8], src: &str) {
+    dst.fill(0);
+    if dst.is_empty() {
+        return;
+    }
+    let bytes = src.as_bytes();
+    let copy_len = bytes.len().min(dst.len() - 1);
+    dst[..copy_len].copy_from_slice(&bytes[..copy_len]);
+}
 
 fn to_c_msg(msg: &AdsbMessage) -> AirwaveRsAdsbMsg {
     let mut out = AirwaveRsAdsbMsg {
@@ -28,15 +93,17 @@ fn to_c_msg(msg: &AdsbMessage) -> AirwaveRsAdsbMsg {
         type_code: msg.type_code,
         has_altitude: if msg.altitude_ft.is_some() { 1 } else { 0 },
         has_position: if msg.lat.is_some() && msg.lon.is_some() { 1 } else { 0 },
-        _pad: 0,
+        has_velocity: if msg.groundspeed_kt.is_some() || msg.vertical_rate_fpm.is_some() { 1 } else { 0 },
         altitude_ft: msg.altitude_ft.unwrap_or(0),
+        vertical_rate_fpm: msg.vertical_rate_fpm.unwrap_or(0),
         lat: msg.lat.unwrap_or(0.0),
         lon: msg.lon.unwrap_or(0.0),
+        groundspeed_kt: msg.groundspeed_kt.unwrap_or(0.0),
+        heading_deg: msg.heading_deg.unwrap_or(0.0),
         callsign: [0u8; 10],
+        _pad: [0u8; 6],
     };
-    let bytes = msg.callsign.as_bytes();
-    let copy_len = bytes.len().min(9);
-    out.callsign[..copy_len].copy_from_slice(&bytes[..copy_len]);
+    copy_c_str(&mut out.callsign, &msg.callsign);
     out
 }
 
@@ -143,6 +210,91 @@ pub extern "C" fn airwave_rs_ax25_verify_fcs(data: *const u8, len: usize) -> i32
         }
         let bytes = unsafe { slice::from_raw_parts(data, len) };
         if aprs::verify_fcs(bytes) { 1 } else { 0 }
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn airwave_rs_decode_ais_payload(
+    payload: *const u8,
+    len: usize,
+    fill_bits: i32,
+    out_report: *mut AirwaveRsAisReport,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if payload.is_null()
+            || out_report.is_null()
+            || !out_report.is_aligned()
+            || len == 0
+            || len > (isize::MAX as usize)
+            || !(0..=5).contains(&fill_bits)
+        {
+            return 0;
+        }
+        let bytes = unsafe { slice::from_raw_parts(payload, len) };
+        let Ok(s) = std::str::from_utf8(bytes) else {
+            return 0;
+        };
+        let Some(rep) = ais::decode_6bit_payload(s, fill_bits as usize) else {
+            return 0;
+        };
+        let c_rep = AirwaveRsAisReport {
+            message_type: rep.msg_type,
+            nav_status: rep.nav_status.unwrap_or(15),
+            has_position: if rep.lat.is_some() && rep.lon.is_some() { 1 } else { 0 },
+            _pad: 0,
+            mmsi: rep.mmsi,
+            sog_knots: rep.sog_knots.unwrap_or(0.0),
+            cog_deg: rep.cog_deg.unwrap_or(0.0),
+            lat: rep.lat.unwrap_or(0.0),
+            lon: rep.lon.unwrap_or(0.0),
+        };
+        unsafe { *out_report = c_rep };
+        1
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn airwave_rs_decode_aprs_ax25(
+    frame: *const u8,
+    len: usize,
+    out_pkt: *mut AirwaveRsAprsPacket,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if frame.is_null()
+            || out_pkt.is_null()
+            || !out_pkt.is_aligned()
+            || len < 18
+            || len > (isize::MAX as usize)
+        {
+            return 0;
+        }
+        let bytes = unsafe { slice::from_raw_parts(frame, len) };
+        let Some(pkt) = aprs::decode_ax25_frame(bytes) else {
+            return 0;
+        };
+        let mut out = AirwaveRsAprsPacket {
+            has_position: if pkt.lat.is_some() && pkt.lon.is_some() { 1 } else { 0 },
+            symbol_table: if pkt.symbol_table.is_ascii() { pkt.symbol_table as u8 } else { b'/' },
+            symbol_code: if pkt.symbol_code.is_ascii() { pkt.symbol_code as u8 } else { b'>' },
+            digi_count: pkt.digipeaters.len().min(8) as u8,
+            _pad: 0,
+            lat: pkt.lat.unwrap_or(0.0),
+            lon: pkt.lon.unwrap_or(0.0),
+            source: [0u8; 16],
+            dest: [0u8; 16],
+            digis: [[0u8; 16]; 8],
+            comment: [0u8; 128],
+        };
+        copy_c_str(&mut out.source, &pkt.source);
+        copy_c_str(&mut out.dest, &pkt.dest);
+        for (i, d) in pkt.digipeaters.iter().take(8).enumerate() {
+            copy_c_str(&mut out.digis[i], d);
+        }
+        copy_c_str(&mut out.comment, &pkt.comment);
+        unsafe { *out_pkt = out };
+        1
     }))
     .unwrap_or(0)
 }

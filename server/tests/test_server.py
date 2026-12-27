@@ -351,6 +351,61 @@ class AirwaveServerTest(unittest.TestCase):
         after = self._get_json("/api/v1/transmissions?q=Rissani")
         self.assertEqual(after["total"], 0)
 
+    def test_07_cot_export_csv_safety_and_user_version(self) -> None:
+        import sqlite3
+        import xml.etree.ElementTree as ET
+
+        db_path = Path(self.tmp_dir) / "airwave_log.db"
+        with sqlite3.connect(str(db_path)) as conn:
+            ver = conn.execute("PRAGMA user_version;").fetchone()[0]
+        self.assertEqual(ver, 1)
+
+        # Insert transmission with CSV formula prefix and XML control char
+        batch = {
+            "device": {"id": "py-test-sec", "name": "Test"},
+            "transmissions": [
+                {
+                    "client_uuid": "py-csv-xml-001",
+                    "trip_id": "trip-morocco-atlas-2026",
+                    "started_utc": "2026-12-27T12:30:00Z",
+                    "ended_utc": "2026-12-27T12:30:05Z",
+                    "duration_ms": 5000,
+                    "freq_hz": 446093750,
+                    "channel_label": "=HYPERLINK(\"http://bad\")",
+                    "band": "PMR446",
+                    "mode": "DESERT",
+                    "lat": 31.1234,
+                    "lon": -4.0123,
+                    "starred": True,
+                    "transcript": "Ctrl\x07Check\x0bOK",
+                }
+            ],
+        }
+        st, _, _ = self._request(
+            "POST",
+            "/api/v1/sync/batch",
+            data=json.dumps(batch).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st, 200)
+
+        cs, cb, _ = self._request("GET", "/api/v1/export/csv?starred=true")
+        self.assertEqual(cs, 200)
+        csv_text = cb.decode("utf-8")
+        self.assertIn("'=HYPERLINK", csv_text)
+        self.assertNotIn("Rissani", csv_text)
+
+        cot_st, cot_body, cot_ct = self._request("GET", "/api/v1/export/cot?trip_id=trip-morocco-atlas-2026")
+        self.assertEqual(cot_st, 200)
+        self.assertIn("xml", cot_ct)
+        root = ET.fromstring(cot_body)
+        self.assertEqual(root.tag, "events")
+        self.assertGreaterEqual(len(list(root.findall("event"))), 1)
+        cot_text = cot_body.decode("utf-8")
+        self.assertNotIn("\x07", cot_text)
+        self.assertNotIn("\x0b", cot_text)
+        self.assertIn("CtrlCheckOK", cot_text)
+
 
 class AirwaveAuthTest(unittest.TestCase):
     port: int
@@ -410,8 +465,14 @@ class AirwaveAuthTest(unittest.TestCase):
                 cls.proc.kill()
         shutil.rmtree(cls.tmp_dir, ignore_errors=True)
 
-    def _status_code(self, headers: dict[str, str] | None = None) -> int:
-        req = urllib.request.Request(f"{self.base_url}/api/v1/sync/status", headers=headers or {})
+    def _status_code(
+        self,
+        path: str = "/api/v1/sync/status",
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        data: bytes | None = None,
+    ) -> int:
+        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers or {}, method=method)
         try:
             with urllib.request.urlopen(req, timeout=5) as resp:
                 return resp.status
@@ -420,8 +481,19 @@ class AirwaveAuthTest(unittest.TestCase):
 
     def test_bearer_token_enforcement(self) -> None:
         self.assertEqual(self._status_code(), 401)
-        self.assertEqual(self._status_code({"Authorization": "Bearer wrong-token"}), 403)
-        self.assertEqual(self._status_code({"Authorization": f"Bearer {self.token}"}), 200)
+        self.assertEqual(self._status_code(headers={"Authorization": "Bearer wrong-token"}), 403)
+        self.assertEqual(self._status_code(headers={"Authorization": f"Bearer {self.token}"}), 200)
+        self.assertEqual(
+            self._status_code(
+                "/api/v1/transmissions/1",
+                method="PATCH",
+                headers={"Content-Type": "application/json"},
+                data=b'{"starred":true}',
+            ),
+            401,
+        )
+        self.assertEqual(self._status_code("/api/v1/transmissions/1", method="DELETE"), 401)
+        self.assertEqual(self._status_code("/api/v1/transmissions/1/retranscribe", method="POST"), 401)
 
 
 if __name__ == "__main__":

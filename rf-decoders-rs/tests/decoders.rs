@@ -133,3 +133,68 @@ fn ffi_rejects_overflow_sample_count() {
         0
     );
 }
+
+#[test]
+fn decodes_adsb_tc19_velocity() {
+    let mut vel_frame = [0u8; 14];
+    vel_frame[0] = 0x8D;
+    vel_frame[1] = 0x40;
+    vel_frame[2] = 0x09;
+    vel_frame[3] = 0x3E;
+    vel_frame[4] = (19u8 << 3) | 1u8;
+    vel_frame[5] = (1u8 << 2) | ((101u16 >> 8) as u8);
+    vel_frame[6] = (101u16 & 0xFF) as u8;
+    vel_frame[7] = (101u16 >> 3) as u8;
+    vel_frame[8] = ((101u16 & 0x07) << 5) as u8;
+    let crc = adsb::crc24(&vel_frame[..11]);
+    vel_frame[11] = ((crc >> 16) & 0xFF) as u8;
+    vel_frame[12] = ((crc >> 8) & 0xFF) as u8;
+    vel_frame[13] = (crc & 0xFF) as u8;
+
+    let msg = adsb::decode_df17(&vel_frame, 51.0, 1.0).expect("valid TC19");
+    assert!((msg.groundspeed_kt.unwrap() - 141.42).abs() < 1.0);
+    assert!((msg.heading_deg.unwrap() - 315.0).abs() < 1.0);
+}
+
+#[test]
+fn ffi_decodes_ais_and_aprs() {
+    use airwave_rf_decoders::ffi::{
+        airwave_rs_decode_ais_payload, airwave_rs_decode_aprs_ax25, AirwaveRsAisReport,
+        AirwaveRsAprsPacket,
+    };
+
+    let ais_payload = b"15M67FC000G?ufbE`FepT@3n00Sa";
+    let mut rep = AirwaveRsAisReport::default();
+    assert_eq!(
+        airwave_rs_decode_ais_payload(ais_payload.as_ptr(), ais_payload.len(), 0, &mut rep),
+        1
+    );
+    assert_eq!(rep.message_type, 1);
+    assert_eq!(rep.mmsi, 366053209);
+    assert_eq!(rep.has_position, 1);
+
+    let encode_addr = |call: &str, ssid: u8, last: bool| -> [u8; 7] {
+        let mut out = [b' ' << 1; 7];
+        for (i, ch) in call.bytes().take(6).enumerate() {
+            out[i] = ch << 1;
+        }
+        out[6] = 0x60 | ((ssid & 0x0F) << 1) | if last { 1 } else { 0 };
+        out
+    };
+    let mut body = Vec::new();
+    body.extend_from_slice(&encode_addr("APRS", 0, false));
+    body.extend_from_slice(&encode_addr("CN8XX", 9, false));
+    body.extend_from_slice(&encode_addr("WIDE1", 1, true));
+    body.extend_from_slice(&[0x03, 0xF0]);
+    body.extend_from_slice(b"!3106.14N/00400.71W>Atlas");
+    let fcs = aprs::crc16_ccitt(&body);
+    body.extend_from_slice(&fcs.to_le_bytes());
+
+    let mut pkt = AirwaveRsAprsPacket::default();
+    assert_eq!(airwave_rs_decode_aprs_ax25(body.as_ptr(), body.len(), &mut pkt), 1);
+    assert_eq!(pkt.has_position, 1);
+    assert_eq!(pkt.digi_count, 1);
+    assert_eq!(pkt.symbol_table, b'/');
+    assert_eq!(pkt.symbol_code, b'>');
+    assert!((pkt.lat - 31.1023).abs() < 0.01);
+}

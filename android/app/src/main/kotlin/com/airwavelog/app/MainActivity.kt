@@ -1,10 +1,15 @@
 package com.airwavelog.app
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -33,12 +38,10 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,24 +59,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.airwavelog.ai.LiveAudioPlayer
+import androidx.core.content.ContextCompat
 import com.airwavelog.ai.WavAudioWriter
 import com.airwavelog.data.AirwaveDatabaseProvider
 import com.airwavelog.data.PresetRepository
 import com.airwavelog.data.RfiMaskEntity
 import com.airwavelog.data.TransmissionEntity
-import com.airwavelog.dsp.NativeDspEngine
 import com.airwavelog.sync.AirwaveSyncApi
 import com.airwavelog.sync.CotPublisher
 import com.airwavelog.sync.SyncScheduler
 import com.airwavelog.sync.SyncWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import java.time.Instant
 import java.util.UUID
@@ -143,27 +142,9 @@ private fun AirwaveClientScreen(
     initialToken: String,
     onSaveSyncConfig: (String, String) -> Unit
 ) {
+    val ctx = LocalContext.current
+    val radioState by RadioEngineController.state.collectAsState()
     var tab by remember { mutableIntStateOf(0) }
-    var activeMode by remember { mutableStateOf("HOME") }
-    var isHolding by remember { mutableStateOf(false) }
-    var lastAction by remember { mutableStateOf("Ready — rtl_tcp or Bench Sim") }
-    var rtlConnected by remember { mutableStateOf(false) }
-    var tunedFreqHz by remember { mutableLongStateOf(156_800_000L) }
-    val dspEngine = remember { NativeDspEngine() }
-    val audioPlayer = remember { LiveAudioPlayer(16_000) }
-    val regionLabel = remember {
-        runCatching { dspEngine.classifyGeofence(51.1279, 1.3134) }.getOrDefault("UK · English Channel")
-    }
-
-    DisposableEffect(Unit) {
-        audioPlayer.start()
-        onDispose {
-            runCatching { audioPlayer.stop() }
-            runCatching { dspEngine.closeSource() }
-            runCatching { dspEngine.close() }
-        }
-    }
-
     val tabs = listOf("Monitor", "Car Dash", "Presets", "Sync")
 
     Scaffold(
@@ -176,9 +157,9 @@ private fun AirwaveClientScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Airwave Log · $regionLabel", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("Airwave Log · ${radioState.regionLabel}", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     Text(
-                        lastAction,
+                        radioState.lastAction,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.secondary
@@ -198,49 +179,36 @@ private fun AirwaveClientScreen(
 
             when (tab) {
                 0 -> HomeMonitorTab(
-                    dspEngine = dspEngine,
-                    audioPlayer = audioPlayer,
-                    activeMode = activeMode,
-                    rtlConnected = rtlConnected,
-                    tunedFreqHz = tunedFreqHz,
-                    onRtlConnectedChange = { rtlConnected = it },
-                    onTunedFreqChange = { tunedFreqHz = it },
-                    onModeChange = {
-                        activeMode = it
-                        lastAction = "Mode switched to $it"
+                    radioState = radioState,
+                    onConnect = { RadioEngineController.connect(ctx, it) },
+                    onDisconnect = { RadioEngineController.disconnect(ctx) },
+                    onTune = { freqHz, modType, bwHz, label ->
+                        RadioEngineController.tune(freqHz, modType, bwHz, label)
                     },
-                    onStatusMessage = { lastAction = it }
+                    onModeChange = { RadioEngineController.setMode(it) },
+                    onListenAudioChange = { RadioEngineController.setListenAudio(it) }
                 )
                 1 -> CarDashboardTab(
-                    activeMode = activeMode,
-                    isHolding = isHolding,
-                    onHoldToggle = {
-                        isHolding = !isHolding
-                        lastAction = if (isHolding) "HOLDING current channel" else "Resumed Park-Window scan"
-                    },
-                    onReplay = { lastAction = "Replaying last denoised voice clip…" },
-                    onLockout = { lastAction = "Channel locked out temporarily" },
-                    onPinGps = { lastAction = "GPS bookmark pinned for sync" },
-                    onModeChange = {
-                        activeMode = it
-                        lastAction = "Mode switched to $it"
-                    }
+                    activeMode = radioState.activeMode,
+                    isHolding = radioState.isHolding,
+                    onHoldToggle = { RadioEngineController.toggleHold() },
+                    onReplay = { RadioEngineController.replayLast() },
+                    onLockout = { RadioEngineController.lockoutCurrent() },
+                    onPinGps = { RadioEngineController.pinGps() },
+                    onModeChange = { RadioEngineController.setMode(it) }
                 )
                 2 -> PresetsTab(
-                    onTunePreset = { freqHz, label ->
-                        tunedFreqHz = freqHz
+                    onTunePreset = { freqHz, modType, bwHz, label ->
+                        RadioEngineController.tune(freqHz, modType, bwHz, label)
                         tab = 0
-                        lastAction = "Tuned ${"%.3f".format(freqHz / 1_000_000.0)} MHz · $label"
                     }
                 )
                 else -> OverlandSyncTab(
-                    dspEngine = dspEngine,
-                    rtlConnected = rtlConnected,
-                    tunedFreqHz = tunedFreqHz,
+                    tunedFreqHz = radioState.tunedFreqHz,
                     initialServerUrl = initialServerUrl,
                     initialToken = initialToken,
                     onSaveSyncConfig = onSaveSyncConfig,
-                    onStatusMessage = { lastAction = it }
+                    onStatusMessage = { RadioEngineController.setStatus(it) }
                 )
             }
         }
@@ -249,116 +217,52 @@ private fun AirwaveClientScreen(
 
 @Composable
 private fun HomeMonitorTab(
-    dspEngine: NativeDspEngine,
-    audioPlayer: LiveAudioPlayer,
-    activeMode: String,
-    rtlConnected: Boolean,
-    tunedFreqHz: Long,
-    onRtlConnectedChange: (Boolean) -> Unit,
-    onTunedFreqChange: (Long) -> Unit,
+    radioState: RadioUiState,
+    onConnect: (String) -> Unit,
+    onDisconnect: () -> Unit,
+    onTune: (Long, Int, Int, String) -> Unit,
     onModeChange: (String) -> Unit,
-    onStatusMessage: (String) -> Unit
+    onListenAudioChange: (Boolean) -> Unit
 ) {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var hostPort by remember { mutableStateOf("10.0.2.2:1234") }
+    var hostPort by remember { mutableStateOf(radioState.hostPort) }
     var benchSimEnabled by remember { mutableStateOf(true) }
-    var listenAudio by remember { mutableStateOf(false) }
     var tick by remember { mutableIntStateOf(0) }
-    var peakReadout by remember { mutableStateOf("Bench Sim active") }
-    var overloadFlag by remember { mutableStateOf(false) }
-    var detectedLine by remember { mutableStateOf("") }
-    val spectrum = remember { mutableStateListOf<Float>().apply { repeat(96) { add(-85f) } } }
+    val simSpectrum = remember { mutableStateListOf<Float>().apply { repeat(96) { add(-85f) } } }
     val recentLogs by remember {
         AirwaveDatabaseProvider.get(ctx).transmissionDao().observeRecent(10)
     }.collectAsState(initial = emptyList())
     val primaryColor = MaterialTheme.colorScheme.primary
     val secondaryColor = MaterialTheme.colorScheme.secondary
 
-    LaunchedEffect(listenAudio) {
-        audioPlayer.muted = !listenAudio
-    }
-
-    // Stream real FFT spectrum + optional live demodulated audio from rtl_tcp when connected.
-    LaunchedEffect(rtlConnected, tunedFreqHz, listenAudio) {
-        if (!rtlConnected) return@LaunchedEffect
-        val rate = if (tunedFreqHz == 1_090_000_000L) 2_000_000 else 2_048_000
-        withContext(Dispatchers.IO) {
-            dspEngine.setSampleRate(rate)
-            dspEngine.setCenterFreq(tunedFreqHz)
-        }
-        while (isActive && rtlConnected) {
-            val result = withContext(Dispatchers.IO) {
-                if (tunedFreqHz == 1_090_000_000L) {
-                    val call = dspEngine.detectAdsbCallsign()
-                    Triple<FloatArray?, Boolean, String?>(null, false, call)
-                } else {
-                    val bins = dspEngine.readSpectrumDbfs(tunedFreqHz, rate)
-                    val ovl = dspEngine.isAdcOverloaded()
-                    if (listenAudio) {
-                        val mod = if (tunedFreqHz in 118_000_000..137_000_000) 0 else 1
-                        val bw = if (mod == 0) 25_000 else 12_500
-                        dspEngine.demodulateAudio(tunedFreqHz, tunedFreqHz, rate, mod, bw)
-                            ?.let { audioPlayer.writeFloatPcm(it) }
-                    }
-                    val cc = if (bins != null) {
-                        val hits = dspEngine.detectCloseCall(bins, tunedFreqHz, rate)
-                        if (hits.isNotEmpty()) "Close Call: ${"%.3f".format(hits[0] / 1_000_000.0)} MHz" else null
-                    } else null
-                    Triple(bins, ovl, cc)
-                }
-            }
-            val bins = result.first
-            overloadFlag = result.second
-            result.third?.let { detectedLine = it }
-            if (bins != null && bins.size >= 96) {
-                var bestIdx = 0
-                var bestDb = -999f
-                val step = bins.size / 96
-                for (i in 0 until 96) {
-                    var maxBin = -120f
-                    val start = i * step
-                    val end = minOf(bins.size, start + step)
-                    for (j in start until end) {
-                        if (bins[j] > maxBin) maxBin = bins[j]
-                        if (bins[j] > bestDb) {
-                            bestDb = bins[j]
-                            bestIdx = j
-                        }
-                    }
-                    spectrum[i] = maxBin.coerceIn(-100f, 0f)
-                }
-                val binHz = rate.toDouble() / bins.size.toDouble()
-                val peakHz = (tunedFreqHz - rate / 2.0) + bestIdx * binHz
-                peakReadout = "Peak ${"%.3f".format(peakHz / 1_000_000.0)} MHz (${"%.1f".format(bestDb)} dBFS)"
-            } else if (tunedFreqHz == 1_090_000_000L) {
-                peakReadout = "1090 MHz ADS-B Mode-S RX active"
-            }
-            delay(if (listenAudio) 40L else 160L)
-        }
-    }
-
-    // Fallback synthetic Bench Sim animation when not connected to rtl_tcp.
-    LaunchedEffect(rtlConnected, benchSimEnabled) {
-        if (rtlConnected) return@LaunchedEffect
-        peakReadout = if (benchSimEnabled) "Bench Sim active" else "Spectrum paused"
-        while (!rtlConnected && benchSimEnabled) {
+    LaunchedEffect(radioState.rtlConnected, benchSimEnabled) {
+        if (radioState.rtlConnected) return@LaunchedEffect
+        while (!radioState.rtlConnected && benchSimEnabled) {
             for (i in 0 until 96) {
                 val base = -88f + abs(sin((i * 0.4 + tick * 0.25).toDouble()).toFloat()) * 8f
                 val peak1 = 36f * exp(-((i - 28f) * (i - 28f)) / 10f)
                 val peak2 = (22f + 10f * sin((tick * 0.5).toDouble()).toFloat()) * exp(-((i - 66f) * (i - 66f)) / 7f)
-                spectrum[i] = (base + peak1 + peak2).coerceIn(-100f, -20f)
+                simSpectrum[i] = (base + peak1 + peak2).coerceIn(-100f, -20f)
             }
             tick++
             delay(140L)
         }
     }
 
+    val displayedSpectrum = if (radioState.rtlConnected) radioState.spectrum else simSpectrum
+    val peakReadout = if (radioState.rtlConnected) {
+        radioState.peakReadout
+    } else if (benchSimEnabled) {
+        "Bench Sim active"
+    } else {
+        "Spectrum paused"
+    }
+
     val quickTunes = listOf(
-        "156.800 Marine" to 156_800_000L,
-        "121.500 Air" to 121_500_000L,
-        "446.094 PMR" to 446_093_750L,
-        "1090 ADS-B" to 1_090_000_000L
+        Triple("156.800 Marine", 156_800_000L, 1 to 12_500),
+        Triple("121.500 Air", 121_500_000L, 0 to 25_000),
+        Triple("446.094 PMR", 446_093_750L, 1 to 12_500),
+        Triple("1090 ADS-B", 1_090_000_000L, 0 to 2_000_000)
     )
 
     val watchList = listOf(
@@ -370,7 +274,6 @@ private fun HomeMonitorTab(
     )
 
     Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        // rtl_tcp source bar for Virtual Dual RTL2832U / under-seat Pi box
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -378,45 +281,42 @@ private fun HomeMonitorTab(
         ) {
             OutlinedTextField(
                 value = hostPort,
-                onValueChange = { hostPort = it },
+                onValueChange = {
+                    hostPort = it
+                    RadioEngineController.setHostPort(it)
+                },
                 label = { Text("rtl_tcp host:port") },
                 singleLine = true,
                 modifier = Modifier.weight(1f)
             )
             Button(
                 onClick = {
-                    if (rtlConnected) {
-                        scope.launch {
-                            withContext(Dispatchers.IO) { dspEngine.closeSource() }
-                            onRtlConnectedChange(false)
-                            onStatusMessage("Disconnected rtl_tcp")
-                        }
+                    if (radioState.rtlConnected) {
+                        onDisconnect()
                     } else {
-                        val parts = hostPort.trim().split(":")
-                        val host = parts.getOrNull(0).orEmpty().ifBlank { "10.0.2.2" }
-                        val port = parts.getOrNull(1)?.toIntOrNull() ?: 1234
-                        scope.launch {
-                            onStatusMessage("Connecting $host:$port…")
-                            val ok = withContext(Dispatchers.IO) { dspEngine.openRtlTcp(host, port) }
-                            onRtlConnectedChange(ok)
-                            onStatusMessage(if (ok) "Live rtl_tcp: $host:$port" else "Failed to reach $host:$port")
-                        }
+                        onConnect(hostPort)
                     }
                 }
             ) {
-                Text(if (rtlConnected) "Disconnect" else "Connect")
+                Text(if (radioState.rtlConnected) "Disconnect" else "Connect")
             }
         }
 
-        // Quick-tune chips
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            quickTunes.forEach { (lbl, freq) ->
-                val active = tunedFreqHz == freq
-                if (active) Button(onClick = { onTunedFreqChange(freq) }) { Text(lbl, fontSize = 11.sp) }
-                else OutlinedButton(onClick = { onTunedFreqChange(freq) }) { Text(lbl, fontSize = 11.sp) }
+            quickTunes.forEach { (lbl, freq, modBw) ->
+                val active = radioState.tunedFreqHz == freq
+                if (active) {
+                    Button(onClick = { onTune(freq, modBw.first, modBw.second, lbl) }) {
+                        Text(lbl, fontSize = 11.sp)
+                    }
+                } else {
+                    OutlinedButton(onClick = { onTune(freq, modBw.first, modBw.second, lbl) }) {
+                        Text(lbl, fontSize = 11.sp)
+                    }
+                }
             }
         }
 
@@ -426,12 +326,12 @@ private fun HomeMonitorTab(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                if (overloadFlag) "OVERLOAD · $peakReadout" else peakReadout,
+                if (radioState.overloadFlag) "OVERLOAD · $peakReadout" else peakReadout,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
-                color = if (overloadFlag) Color(0xFFE05252) else MaterialTheme.colorScheme.onBackground
+                color = if (radioState.overloadFlag) Color(0xFFE05252) else MaterialTheme.colorScheme.onBackground
             )
-            if (!rtlConnected) {
+            if (!radioState.rtlConnected) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Bench Sim", fontSize = 11.sp, modifier = Modifier.padding(end = 4.dp))
                     Switch(checked = benchSimEnabled, onCheckedChange = { benchSimEnabled = it })
@@ -445,11 +345,12 @@ private fun HomeMonitorTab(
                 .height(132.dp)
                 .background(Color(0xFF0B1117))
         ) {
+            if (displayedSpectrum.size < 2) return@Canvas
             val w = size.width
             val h = size.height
             val path = Path()
-            spectrum.forEachIndexed { idx, db ->
-                val x = (idx / (spectrum.size - 1f)) * w
+            displayedSpectrum.forEachIndexed { idx, db ->
+                val x = (idx / (displayedSpectrum.size - 1f)) * w
                 val norm = ((db + 100f) / 100f).coerceIn(0f, 1f)
                 val y = h - norm * h
                 if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
@@ -463,9 +364,9 @@ private fun HomeMonitorTab(
             drawPath(path = path, color = primaryColor, style = Stroke(width = 2.5f))
         }
 
-        if (detectedLine.isNotEmpty()) {
+        if (radioState.detectedLine.isNotEmpty()) {
             Text(
-                "LIVE HIT · $detectedLine",
+                "LIVE HIT · ${radioState.detectedLine}",
                 fontFamily = FontFamily.Monospace,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
@@ -475,15 +376,15 @@ private fun HomeMonitorTab(
 
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             listOf("HOME", "CITY", "DESERT", "CAMP").forEach { mode ->
-                if (activeMode == mode) Button(onClick = { onModeChange(mode) }) { Text(mode, fontSize = 10.sp) }
+                if (radioState.activeMode == mode) Button(onClick = { onModeChange(mode) }) { Text(mode, fontSize = 10.sp) }
                 else OutlinedButton(onClick = { onModeChange(mode) }) { Text(mode, fontSize = 10.sp) }
             }
             Spacer(Modifier.weight(1f))
-            if (rtlConnected) {
-                if (listenAudio) {
-                    Button(onClick = { listenAudio = false }) { Text("Mute", fontSize = 11.sp) }
+            if (radioState.rtlConnected) {
+                if (radioState.listenAudio) {
+                    Button(onClick = { onListenAudioChange(false) }) { Text("Mute", fontSize = 11.sp) }
                 } else {
-                    OutlinedButton(onClick = { listenAudio = true }) { Text("Listen", fontSize = 11.sp) }
+                    OutlinedButton(onClick = { onListenAudioChange(true) }) { Text("Listen", fontSize = 11.sp) }
                 }
             }
         }
@@ -508,7 +409,7 @@ private fun HomeMonitorTab(
 }
 
 @Composable
-private fun PresetsTab(onTunePreset: (Long, String) -> Unit) {
+private fun PresetsTab(onTunePreset: (Long, Int, Int, String) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val presets by remember {
@@ -542,7 +443,16 @@ private fun PresetsTab(onTunePreset: (Long, String) -> Unit) {
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (p.modulation != "TELEMETRY") {
-                            OutlinedButton(onClick = { onTunePreset(p.freqHz, p.label) }) {
+                            OutlinedButton(
+                                onClick = {
+                                    onTunePreset(
+                                        p.freqHz,
+                                        RadioEngineController.modulationCode(p.modulation, p.freqHz),
+                                        RadioEngineController.defaultBandwidthHz(p.modulation, p.bandwidthHz),
+                                        p.label
+                                    )
+                                }
+                            ) {
                                 Text("Tune", fontSize = 11.sp)
                             }
                         }
@@ -609,10 +519,21 @@ private fun CarDashboardTab(
     }
 }
 
+private fun missingRuntimePermissions(context: Context): List<String> {
+    val needed = mutableListOf<String>()
+    if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+        needed += Manifest.permission.ACCESS_FINE_LOCATION
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+    ) {
+        needed += Manifest.permission.POST_NOTIFICATIONS
+    }
+    return needed
+}
+
 @Composable
 private fun OverlandSyncTab(
-    dspEngine: NativeDspEngine,
-    rtlConnected: Boolean,
     tunedFreqHz: Long,
     initialServerUrl: String,
     initialToken: String,
@@ -630,6 +551,17 @@ private fun OverlandSyncTab(
     var heltecExclude868 by remember { mutableStateOf(prefs.getBoolean("heltec_exclude_868", true)) }
     var statusMsg by remember { mutableStateOf("") }
     var unsyncedCount by remember { mutableIntStateOf(0) }
+    var missingPerms by remember { mutableStateOf(missingRuntimePermissions(ctx)) }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        missingPerms = missingRuntimePermissions(ctx)
+        RadioEngineController.notifyPermissionsUpdated(ctx)
+        val msg = if (missingPerms.isEmpty()) "GPS & notification permissions granted." else "Some permissions remain disabled."
+        statusMsg = msg
+        onStatusMessage(msg)
+    }
 
     suspend fun refreshPending() {
         unsyncedCount = withContext(Dispatchers.IO) {
@@ -737,34 +669,18 @@ private fun OverlandSyncTab(
             Spacer(Modifier.width(2.dp))
             OutlinedButton(onClick = {
                 scope.launch {
-                    val binsJson = withContext(Dispatchers.IO) {
-                        if (rtlConnected && tunedFreqHz != 1_090_000_000L) {
-                            dspEngine.resetRfiMask()
-                            repeat(5) {
-                                val frame = dspEngine.readSpectrumDbfs(tunedFreqHz, 2_048_000)
-                                if (frame != null) dspEngine.calibrateRfiFrame(frame, tunedFreqHz, 2_048_000)
-                            }
-                            val masked = dspEngine.finalizeRfiMask()
-                            val arr = JSONArray()
-                            masked.take(12).forEach { freq ->
-                                arr.put(JSONObject().put("freq_hz", freq).put("power_db", -50.0))
-                            }
-                            arr.toString()
-                        } else {
-                            """[{"freq_hz":446048000,"power_db":-53.4}]"""
-                        }
-                    }
+                    val (live, binsJson) = RadioEngineController.calibrateRfiJson()
                     withContext(Dispatchers.IO) {
                         AirwaveDatabaseProvider.get(ctx).rfiMaskDao().insert(
                             RfiMaskEntity(
-                                vehicleName = if (rtlConnected) "Live rtl_tcp RFI Cal" else "Overland 4x4 (Sample)",
+                                vehicleName = if (live) "Live rtl_tcp RFI Cal" else "Overland 4x4 (Sample)",
                                 calibratedUtc = Instant.now().toString(),
                                 binsJson = binsJson
                             )
                         )
                     }
                     SyncScheduler.enqueueImmediateSync(ctx)
-                    statusMsg = if (rtlConnected) "Calibrated live RFI spurs & queued for sync." else "Saved sample RFI mask (connect rtl_tcp for live scan)."
+                    statusMsg = if (live) "Calibrated live RFI spurs & queued for sync." else "Saved sample RFI mask (connect rtl_tcp for live scan)."
                     onStatusMessage(statusMsg)
                 }
             }) { Text("Calibrate RFI") }
@@ -825,7 +741,12 @@ private fun OverlandSyncTab(
                 val targetHost = cotHost.trim().ifBlank { CotPublisher.DEFAULT_MULTICAST_HOST }
                 scope.launch {
                     val res = withContext(Dispatchers.IO) {
-                        CotPublisher(host = targetHost, port = p, enabled = true).sendTestPing()
+                        CotPublisher(
+                            host = targetHost,
+                            port = p,
+                            enabled = true,
+                            appContext = ctx.applicationContext
+                        ).sendTestPing()
                     }
                     statusMsg = res.fold(
                         onSuccess = { "Sent CoT test ping to $targetHost:$p." },
@@ -838,6 +759,13 @@ private fun OverlandSyncTab(
         if (statusMsg.isNotEmpty()) {
             Spacer(Modifier.height(4.dp))
             Text(statusMsg, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        }
+        if (missingPerms.isNotEmpty()) {
+            OutlinedButton(
+                onClick = { permissionLauncher.launch(missingPerms.toTypedArray()) }
+            ) {
+                Text("Grant Permissions (GPS / Alerts)", fontSize = 12.sp)
+            }
         }
     }
 }
