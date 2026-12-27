@@ -191,10 +191,15 @@ jobs:
           python -m playwright install --with-deps chromium
       - name: Run Layer 1 full-stack E2E directly against Native AOT binary
         run: |
-          python -u tools/e2e_stack_test.py \
+          if ! python -u tools/e2e_stack_test.py \
             --server-backend dotnet \
             --server-bin "$PWD/out-aot/airwave-server-dotnet" \
-            --require-browser -v
+            --require-browser -v 2>&1 | tee /tmp/dotnet_aot_e2e.log; then
+            tail -n 12 /tmp/dotnet_aot_e2e.log | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
       - name: Upload Native AOT server binary artifact
         uses: actions/upload-artifact@v4
         with:

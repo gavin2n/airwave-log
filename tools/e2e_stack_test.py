@@ -656,7 +656,19 @@ def run_e2e(
 
                 with socket.create_connection(("127.0.0.1", cot_port), timeout=3) as cot_sock:
                     cot_sock.settimeout(3.0)
-                    snap_xml = cot_sock.recv(65536).decode("utf-8")
+                    snap_buf = b""
+                    snap_deadline = time.time() + 3.0
+                    while time.time() < snap_deadline and (
+                        decoded_callsign.encode("utf-8") not in snap_buf or b"FOL-99" not in snap_buf
+                    ):
+                        try:
+                            chunk = cot_sock.recv(16384)
+                            if not chunk:
+                                break
+                            snap_buf += chunk
+                        except socket.timeout:
+                            break
+                    snap_xml = snap_buf.decode("utf-8", errors="replace")
                     assert "a-n-A-C-F" in snap_xml and decoded_callsign in snap_xml, f"CoT snapshot missing ADS-B: {snap_xml}"
                     assert "b-m-p-s-m" in snap_xml and "FOL-99" in snap_xml, f"CoT snapshot missing TPMS follower: {snap_xml}"
 

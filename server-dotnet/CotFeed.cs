@@ -294,12 +294,15 @@ internal sealed class CotTcpServer : IAsyncDisposable
         {
             await using var stream = client.GetStream();
             var snapshot = _snapshotProvider();
-            foreach (var evt in snapshot)
+            if (snapshot.Count > 0)
             {
-                var bytes = Encoding.UTF8.GetBytes(evt + "\n");
+                var sb = new StringBuilder();
+                foreach (var evt in snapshot)
+                    sb.Append(evt).Append('\n');
+                var bytes = Encoding.UTF8.GetBytes(sb.ToString());
                 await stream.WriteAsync(bytes, ct);
+                await stream.FlushAsync(ct);
             }
-            await stream.FlushAsync(ct);
 
             await foreach (var line in reader.ReadAllAsync(ct))
             {
