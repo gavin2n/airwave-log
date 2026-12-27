@@ -18,6 +18,6 @@ dependencies {
     implementation(project(":data"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.work.runtime.ktx)
-    implementation(libs.okhttp)
+    api(libs.okhttp)
     implementation(libs.kotlinx.coroutines.android)
 }
