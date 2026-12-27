@@ -14,26 +14,31 @@ airwave-log/
 ├── shared/
 │   ├── sync-protocol.md             # v1 REST contract between Android & server
 │   └── presets/uk_eu_nafrica.json   # 48 UK / EU / North Africa channel presets
-├── dsp-core/                        # Portable C++20 SDR DSP library + 14 unit tests
-│   ├── include/airwavelog/          # IqSource, FftEngine, Demodulator, Scanner, VoicePipeline, ADS-B/APRS/AIS
+├── dsp-core/                        # Portable C++20 SDR DSP library + unit tests (links rf-decoders-rs)
+│   ├── include/airwavelog/          # IqSource, FftEngine, Demodulator, Scanner, VoicePipeline, DSP backends
 │   ├── src/
 │   └── tests/test_dsp_core.cpp
-├── server/                          # Self-hosted FastAPI + SQLite WAL/FTS5 + SSE + Vanilla Web UI
+├── rf-decoders-rs/                  # Memory-safe Rust RF packet decoders (ADS-B DF17, AX.25/APRS, AIS)
+├── server-dotnet/                   # Primary self-hosted .NET 10 Native AOT Web Hub (SQLite WAL/FTS5 + SSE)
+├── server/                          # Reference Python FastAPI server + shared web/ static UI + adapters
 │   ├── Dockerfile
 │   ├── requirements.txt
 │   ├── airwave_server/              # DB, SSE broker, keyword/entity indexer, Whisper HTTP hook, REST routes
 │   ├── web/                         # Zero-dependency map (offline vectors + optional OSM), timeline, Rigs/RFI modal
 │   └── tests/test_server.py         # Integration, simulator & Bearer auth tests
 ├── tools/
-│   └── sdr_simulator.py             # Hardware sync simulator (GPS tracks, telemetry, WAV clips)
-├── android/                         # Multi-module Kotlin + Compose + NDK client (API 29+, arm64-v8a)
+│   ├── sdr_simulator.py             # Hardware sync simulator (GPS tracks, telemetry, WAV clips)
+│   ├── sidecar_bridge.py            # Pipe rtl_433 / AIS-catcher / dumpvdl2 stdout -> Web Hub ingest API
+│   ├── vendor_librtlsdr_android.sh  # Stage optional librtlsdr + libusb for direct USB-OTG builds
+│   └── benchmark_vs_competitors.py  # Reproducible .NET vs Python + Rust ADS-B benchmark suite
+├── android/                         # Multi-module Kotlin + Compose + NDK client (API 29+, arm64-v8a & x86_64)
 │   ├── dsp-native/                  # CMake JNI bridge -> dsp-core (FFT, RFI mask, Close Call) + DualDongleManager
 │   ├── ai-pipeline/                 # AudioGatePipeline (500ms pre-roll), WhisperTranscriber, LocalEntityTagger
 │   ├── data/                        # Room DB + FTS4 + bundled uk_eu_nafrica.json + CHIRP parser
 │   ├── sync/                        # OkHttp AirwaveSyncApi + WorkManager SyncWorker & SyncScheduler
 │   ├── car-auto/                    # Android Auto Media3 MediaLibraryService + ForwardingPlayer + TTS
 │   └── app/                         # ForegroundService + Jetpack Compose live spectrum, Car Dash & Sync UI
-└── docker-compose.yml               # One-command self-hosted deployment
+└── docker-compose.yml               # One-command self-hosted .NET 10 Native AOT deployment
 ```
 
 ---
@@ -140,8 +145,13 @@ cargo build --release --manifest-path rf-decoders-rs/Cargo.toml
 ```
 
 ### Documentation & Emulator Routes
+* [`docs/feature-overview.md`](docs/feature-overview.md) — Complete Airwave Log v1 feature overview across DSP, Android/Auto, and `.NET 10 Native AOT` hub.
+* [`docs/install-guide.md`](docs/install-guide.md) — Step-by-step install guide (Docker Compose AOT, standalone binary, Python hub, Android APK/DHU, Pi `rtl_tcp`, sidecars & emulator).
+* [`docs/ideas-and-roadmap.md`](docs/ideas-and-roadmap.md) — v2+ roadmap and brainstorm of extra uses for dual RTL2832U tuners in UK/EU/North Africa.
 * [`docs/architecture.md`](docs/architecture.md) — End-to-end system diagram, dual-dongle role matrix, threading & sync design.
 * [`docs/hardware-and-compliance.md`](docs/hardware-and-compliance.md) — `SMA-KE` dual-stick wiring, Android Auto USB-OTG rules, 4x4 RFI checklist, and UK/EU/Morocco band notes.
+* [`docs/v1-field-test-checklist.md`](docs/v1-field-test-checklist.md) — Day-1 hardware bring-up, RF calibration, and side-by-side competitor test matrix.
+* [`docs/benchmarks.md`](docs/benchmarks.md) — `.NET 10` vs Python FastAPI and `rust-rf` ADS-B throughput benchmarks.
 * [`docs/gpx-routes/morocco_overland.gpx`](docs/gpx-routes/morocco_overland.gpx) & [`docs/gpx-routes/uk_channel_coast.gpx`](docs/gpx-routes/uk_channel_coast.gpx) — Ready-to-load GPX tracks for Android Studio Emulator → Extended Controls → Location.
 
 ### Android Studio Build
