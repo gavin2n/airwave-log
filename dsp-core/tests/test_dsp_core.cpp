@@ -17,6 +17,7 @@
 
 #include "airwavelog/demodulator.hpp"
 #include "airwavelog/fft_engine.hpp"
+#include "airwavelog/geofence.hpp"
 #include "airwavelog/iq_source.hpp"
 #include "airwavelog/pipeline.hpp"
 #include "airwavelog/scanner.hpp"
@@ -484,6 +485,67 @@ void test_rtl_tcp_source_loopback() {
     CHECK(std::fabs(block.samples[0].imag() - (-0.5f)) < 0.03f, "Q sample mismatch");
 }
 
+void test_geofence_selector_regions() {
+    const auto lon = GeofenceSelector::classify(51.5074, -0.1278);
+    CHECK(lon.region == RegionCode::UK && lon.hint == OperatingProfileHint::CITY,
+          "London should classify as UK / CITY");
+    const auto dover = GeofenceSelector::classify(51.1279, 1.3134);
+    CHECK(dover.region == RegionCode::UK && dover.hint == OperatingProfileHint::COASTAL,
+          "Dover should classify as UK / COASTAL");
+    const auto gib = GeofenceSelector::classify(36.1408, -5.3536);
+    CHECK(gib.region == RegionCode::GIBRALTAR_STRAIT && gib.region_tag == "EU",
+          "Gibraltar should classify as GIBRALTAR_STRAIT");
+    const auto merz = GeofenceSelector::classify(31.1024, -4.0118);
+    CHECK(merz.region == RegionCode::NAFRICA && merz.hint == OperatingProfileHint::DESERT,
+          "Merzouga should classify as NAFRICA / DESERT");
+}
+
+void test_ctcss_goertzel_detector() {
+    // Mix 88.5 Hz CTCSS tone under 1 kHz voice tone @ 16 kHz.
+    std::vector<float> audio(8000);  // 500 ms
+    for (std::size_t i = 0; i < audio.size(); ++i) {
+        const double t = static_cast<double>(i) / 16000.0;
+        audio[i] = static_cast<float>(0.25 * std::sin(2.0 * std::numbers::pi * 88.5 * t) +
+                                      0.55 * std::sin(2.0 * std::numbers::pi * 1000.0 * t));
+    }
+    const auto res = CtcssDetector::detect(audio, 16000.0f, 4.0f);
+    CHECK(res.detected, "Should detect 88.5 Hz CTCSS tone under speech");
+    CHECK(std::fabs(res.tone_hz - 88.5f) < 0.2f, "Expected 88.5 Hz tone lock");
+
+    // Speech only without sub-audible tone should not lock.
+    std::vector<float> no_pl(8000);
+    for (std::size_t i = 0; i < no_pl.size(); ++i) {
+        const double t = static_cast<double>(i) / 16000.0;
+        no_pl[i] = static_cast<float>(0.55 * std::sin(2.0 * std::numbers::pi * 1000.0 * t));
+    }
+    const auto miss = CtcssDetector::detect(no_pl, 16000.0f, 4.0f);
+    CHECK(!miss.detected, "Pure 1 kHz audio without CTCSS must not falsely lock");
+}
+
+void test_tpms_ook_burst_detector() {
+    std::vector<float> env(400, 0.02f);
+    // Emit a short Manchester-like OOK burst between samples 80..159
+    for (std::size_t i = 80; i < 160; ++i) {
+        env[i] = ((i / 4) % 2 == 0) ? 0.72f : 0.05f;
+    }
+    const auto bursts = TpmsBurstDetector::detect_bursts(env, 0.25f, 32, 12);
+    CHECK(bursts.size() == 1, "Expected 1 TPMS OOK burst");
+    CHECK(bursts[0].sample_offset == 80, "Burst should start at sample 80");
+    CHECK(bursts[0].length_samples >= 60, "Burst length should capture entire packet");
+    CHECK(bursts[0].sensor_fingerprint.size() == 8, "Fingerprint should be 8 hex chars");
+}
+
+void test_file_iq_source_looping() {
+    std::vector<std::complex<float>> samples = {{0.1f, 0.2f}, {0.3f, 0.4f}, {0.5f, 0.6f}};
+    FileIqSource src(samples, 156800000, 2048000, /*loop=*/true);
+    CHECK(src.open(), "Synthetic FileIqSource should open");
+    IqBlock block;
+    CHECK(src.read_block(7, block), "Looped read should fill 7 samples");
+    CHECK(block.samples.size() == 7, "Expected 7 looped samples");
+    CHECK(std::fabs(block.samples[3].real() - 0.1f) < 1e-5f, "Sample 3 should wrap to 0");
+    CHECK(std::fabs(block.samples[6].real() - 0.1f) < 1e-5f, "Sample 6 should wrap to 0");
+}
+
 }  // namespace
 
 int main() {
@@ -501,9 +563,13 @@ int main() {
     test_digital_buzz_classifier();
     test_multi_vfo_voice_pipeline();
     test_rtl_tcp_source_loopback();
+    test_geofence_selector_regions();
+    test_ctcss_goertzel_detector();
+    test_tpms_ook_burst_detector();
+    test_file_iq_source_looping();
 
     if (g_failures == 0) {
-        std::cout << "All 14 airwave_dsp_core tests passed.\n";
+        std::cout << "All 18 airwave_dsp_core tests passed.\n";
         return EXIT_SUCCESS;
     }
     std::cerr << g_failures << " test(s) failed.\n";

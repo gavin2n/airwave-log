@@ -327,6 +327,30 @@ class AirwaveServerTest(unittest.TestCase):
         self.assertGreaterEqual(sim_txs["total"], 1)
         self.assertTrue(sim_txs["items"][0]["has_denoised_audio"])
 
+    def test_06_stats_rssi_trend_and_delete(self) -> None:
+        stats = self._get_json("/api/v1/stats/bands")
+        self.assertGreaterEqual(len(stats["by_band"]), 3)
+        self.assertGreaterEqual(len(stats["top_frequencies"]), 3)
+
+        # Marine Ch 16 (156.800 MHz) has multiple hits in demo data -> RSSI trend has >= 2 pts.
+        marine = self._get_json("/api/v1/transmissions?band=MARINE&q=Channel")
+        self.assertGreaterEqual(marine["total"], 1)
+        m_id = marine["items"][0]["id"]
+        trend = self._get_json(f"/api/v1/transmissions/{m_id}/rssi-trend")
+        self.assertGreaterEqual(len(trend["points"]), 2)
+
+        # Delete the simulated transmission created in test_05 and confirm audio removed.
+        sim_tx = self._get_json("/api/v1/transmissions?q=Rissani")["items"][0]
+        del_st, del_body, _ = self._request("DELETE", f"/api/v1/transmissions/{sim_tx['id']}")
+        self.assertEqual(del_st, 200)
+        del_res = json.loads(del_body)
+        self.assertEqual(del_res["deleted_id"], sim_tx["id"])
+        self.assertGreaterEqual(len(del_res["removed_audio_files"]), 1)
+
+        # Confirm it is gone from FTS5 search too.
+        after = self._get_json("/api/v1/transmissions?q=Rissani")
+        self.assertEqual(after["total"], 0)
+
 
 class AirwaveAuthTest(unittest.TestCase):
     port: int

@@ -5,6 +5,7 @@
 
 #include "airwavelog/demodulator.hpp"
 #include "airwavelog/fft_engine.hpp"
+#include "airwavelog/geofence.hpp"
 #include "airwavelog/iq_source.hpp"
 #include "airwavelog/scanner.hpp"
 #include "airwavelog/telemetry_decoders.hpp"
@@ -217,6 +218,45 @@ Java_com_airwavelog_dsp_NativeDspEngine_nativeDetectAdsbCallsign(
         }
     }
     return nullptr;
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeDemodulateAudio(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlong ptr,
+    jlong centerFreqHz,
+    jlong targetFreqHz,
+    jint sampleRateHz,
+    jint modType,
+    jint bandwidthHz) {
+    auto* handle = reinterpret_cast<EngineHandle*>(ptr);
+    if (!handle || !handle->source || !handle->source->is_open()) return nullptr;
+    airwavelog::IqBlock block;
+    if (!handle->source->read_block(16384, block)) return nullptr;
+
+    const auto mod = (modType == 0) ? airwavelog::Modulation::AM
+                                    : (modType == 2 ? airwavelog::Modulation::WFM
+                                                    : airwavelog::Modulation::NFM);
+    airwavelog::VfoChannel vfo(
+        static_cast<uint64_t>(targetFreqHz), mod, static_cast<uint32_t>(bandwidthHz), 16000);
+    std::vector<float> pcm = vfo.process(
+        block.samples, static_cast<uint64_t>(centerFreqHz), static_cast<uint32_t>(sampleRateHz));
+    handle->voice_bp.process_buffer(pcm);
+
+    jfloatArray out = env->NewFloatArray(static_cast<jsize>(pcm.size()));
+    if (!pcm.empty()) {
+        env->SetFloatArrayRegion(out, 0, static_cast<jsize>(pcm.size()), pcm.data());
+    }
+    return out;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeClassifyGeofence(
+    JNIEnv* env, jobject /*thiz*/, jdouble lat, jdouble lon) {
+    const auto match = airwavelog::GeofenceSelector::classify(lat, lon);
+    const std::string text = match.region_tag + " · " + match.area_label;
+    return env->NewStringUTF(text.c_str());
 }
 
 }  // extern "C"

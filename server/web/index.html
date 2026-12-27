@@ -6,7 +6,7 @@
   <title>Airwave Log — Spatiotemporal RF Archive</title>
   <meta name="description" content="Self-hosted spatiotemporal radio log explorer, audio archive, and sync hub for Airwave Log dual RTL-SDR hardware clients." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect width='24' height='24' rx='5' fill='%230e1216'/%3E%3Ccircle cx='12' cy='12' r='2.4' fill='%23e5a13e'/%3E%3Cpath d='M7.5 16.5a6.4 6.4 0 0 1 0-9M16.5 7.5a6.4 6.4 0 0 1 0 9' stroke='%23e5a13e' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=4" />
 </head>
 <body>
   <div class="app-shell">
@@ -148,13 +148,16 @@
               <div class="insp-meta" id="insp-meta">—</div>
             </div>
             <div class="insp-actions">
-              <button type="button" id="insp-star-btn" class="btn btn-ghost" title="Star transmission">☆</button>
+              <button type="button" id="insp-retranscribe-btn" class="btn btn-ghost btn-sm" title="Re-transcribe on server Whisper sidecar">Re-AI</button>
+              <button type="button" id="insp-star-btn" class="btn btn-ghost" title="Star transmission (s)">☆</button>
+              <button type="button" id="insp-delete-btn" class="btn btn-ghost btn-danger" title="Delete transmission & audio">Del</button>
               <button type="button" id="insp-close-btn" class="btn btn-icon" aria-label="Close inspector">×</button>
             </div>
           </div>
 
           <p class="insp-transcript" id="insp-transcript"></p>
           <div class="insp-tags" id="insp-tags"></div>
+          <div class="insp-status-msg hidden" id="insp-status-msg"></div>
 
           <div class="audio-bar" id="audio-bar">
             <button type="button" id="audio-play-btn" class="btn btn-primary btn-sm">Play</button>
@@ -169,7 +172,9 @@
 
           <div class="insp-subgrid">
             <div>
-              <h3>Correlated Telemetry (±5m)</h3>
+              <h3>RSSI Trend (±5 kHz)</h3>
+              <div id="insp-rssi-spark" class="rssi-spark muted">Single hit</div>
+              <h3 style="margin-top:6px;">Telemetry (±5m)</h3>
               <ul class="tel-list" id="insp-telemetry"></ul>
             </div>
             <div>
@@ -178,6 +183,7 @@
                 <input type="text" id="insp-notes-input" placeholder="Add field note…" />
                 <button type="button" id="insp-notes-save" class="btn btn-secondary btn-sm">Save</button>
               </div>
+              <p class="shortcut-hint muted">Keys: <kbd>j</kbd>/<kbd>k</kbd> nav · <kbd>space</kbd> play · <kbd>s</kbd> star · <kbd>/</kbd> search</p>
             </div>
           </div>
         </section>
@@ -226,6 +232,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

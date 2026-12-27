@@ -46,6 +46,16 @@ class NativeDspEngine : Closeable {
 
     fun detectAdsbCallsign(): String? = nativeDetectAdsbCallsign(handle)
 
+    fun demodulateAudio(
+        centerFreqHz: Long,
+        targetFreqHz: Long,
+        sampleRateHz: Int = 2_048_000,
+        modType: Int = 1,
+        bandwidthHz: Int = 12_500
+    ): FloatArray? = nativeDemodulateAudio(handle, centerFreqHz, targetFreqHz, sampleRateHz, modType, bandwidthHz)
+
+    fun classifyGeofence(lat: Double, lon: Double): String = nativeClassifyGeofence(lat, lon)
+
     override fun close() {
         if (handle != 0L) {
             nativeDestroy(handle)
@@ -70,6 +80,15 @@ class NativeDspEngine : Closeable {
     private external fun nativeSetGainTenthsDb(ptr: Long, gainTenthsDb: Int): Boolean
     private external fun nativeSetPpmOffset(ptr: Long, ppm: Int): Boolean
     private external fun nativeDetectAdsbCallsign(ptr: Long): String?
+    private external fun nativeDemodulateAudio(
+        ptr: Long,
+        centerFreqHz: Long,
+        targetFreqHz: Long,
+        sampleRateHz: Int,
+        modType: Int,
+        bandwidthHz: Int
+    ): FloatArray?
+    private external fun nativeClassifyGeofence(lat: Double, lon: Double): String
 
     companion object {
         init {

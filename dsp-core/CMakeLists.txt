@@ -14,6 +14,7 @@ add_library(airwave_dsp_core STATIC
     src/scanner.cpp
     src/telemetry_decoders.cpp
     src/pipeline.cpp
+    src/geofence.cpp
 )
 
 target_include_directories(airwave_dsp_core

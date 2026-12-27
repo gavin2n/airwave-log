@@ -86,6 +86,9 @@ interface PresetDao {
     @Query("SELECT * FROM channel_presets WHERE lockedOut = 0 ORDER BY freqHz ASC")
     fun observeActive(): Flow<List<ChannelPresetEntity>>
 
+    @Query("SELECT * FROM channel_presets ORDER BY priority DESC, freqHz ASC")
+    fun observeAll(): Flow<List<ChannelPresetEntity>>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(presets: List<ChannelPresetEntity>)
 

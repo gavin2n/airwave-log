@@ -34,6 +34,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -53,6 +54,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.airwavelog.ai.LiveAudioPlayer
+import com.airwavelog.ai.WavAudioWriter
 import com.airwavelog.data.AirwaveDatabaseProvider
 import com.airwavelog.data.PresetRepository
 import com.airwavelog.data.RfiMaskEntity
@@ -68,6 +71,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.time.Instant
 import java.util.UUID
 import kotlin.math.abs
@@ -143,15 +147,21 @@ private fun AirwaveClientScreen(
     var rtlConnected by remember { mutableStateOf(false) }
     var tunedFreqHz by remember { mutableLongStateOf(156_800_000L) }
     val dspEngine = remember { NativeDspEngine() }
+    val audioPlayer = remember { LiveAudioPlayer(16_000) }
+    val regionLabel = remember {
+        runCatching { dspEngine.classifyGeofence(51.1279, 1.3134) }.getOrDefault("UK · English Channel")
+    }
 
     DisposableEffect(Unit) {
+        audioPlayer.start()
         onDispose {
+            runCatching { audioPlayer.stop() }
             runCatching { dspEngine.closeSource() }
             runCatching { dspEngine.close() }
         }
     }
 
-    val tabs = listOf("Home Monitor", "Car Dash", "Overland & Sync")
+    val tabs = listOf("Monitor", "Car Dash", "Presets", "Sync")
 
     Scaffold(
         modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
@@ -163,7 +173,7 @@ private fun AirwaveClientScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Airwave Log", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Text("Airwave Log · $regionLabel", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     Text(
                         lastAction,
                         fontFamily = FontFamily.Monospace,
@@ -172,20 +182,21 @@ private fun AirwaveClientScreen(
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Night Red", fontSize = 12.sp, modifier = Modifier.padding(end = 6.dp))
+                    Text("Red", fontSize = 12.sp, modifier = Modifier.padding(end = 6.dp))
                     Switch(checked = nightVision, onCheckedChange = onToggleNightVision)
                 }
             }
 
             TabRow(selectedTabIndex = tab) {
                 tabs.forEachIndexed { idx, title ->
-                    Tab(selected = tab == idx, onClick = { tab = idx }, text = { Text(title) })
+                    Tab(selected = tab == idx, onClick = { tab = idx }, text = { Text(title, fontSize = 12.sp) })
                 }
             }
 
             when (tab) {
                 0 -> HomeMonitorTab(
                     dspEngine = dspEngine,
+                    audioPlayer = audioPlayer,
                     activeMode = activeMode,
                     rtlConnected = rtlConnected,
                     tunedFreqHz = tunedFreqHz,
@@ -212,6 +223,13 @@ private fun AirwaveClientScreen(
                         lastAction = "Mode switched to $it"
                     }
                 )
+                2 -> PresetsTab(
+                    onTunePreset = { freqHz, label ->
+                        tunedFreqHz = freqHz
+                        tab = 0
+                        lastAction = "Tuned ${"%.3f".format(freqHz / 1_000_000.0)} MHz · $label"
+                    }
+                )
                 else -> OverlandSyncTab(
                     dspEngine = dspEngine,
                     rtlConnected = rtlConnected,
@@ -229,6 +247,7 @@ private fun AirwaveClientScreen(
 @Composable
 private fun HomeMonitorTab(
     dspEngine: NativeDspEngine,
+    audioPlayer: LiveAudioPlayer,
     activeMode: String,
     rtlConnected: Boolean,
     tunedFreqHz: Long,
@@ -237,19 +256,28 @@ private fun HomeMonitorTab(
     onModeChange: (String) -> Unit,
     onStatusMessage: (String) -> Unit
 ) {
+    val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var hostPort by remember { mutableStateOf("10.0.2.2:1234") }
     var benchSimEnabled by remember { mutableStateOf(true) }
+    var listenAudio by remember { mutableStateOf(false) }
     var tick by remember { mutableIntStateOf(0) }
     var peakReadout by remember { mutableStateOf("Bench Sim active") }
     var overloadFlag by remember { mutableStateOf(false) }
     var detectedLine by remember { mutableStateOf("") }
     val spectrum = remember { mutableStateListOf<Float>().apply { repeat(96) { add(-85f) } } }
+    val recentLogs by remember {
+        AirwaveDatabaseProvider.get(ctx).transmissionDao().observeRecent(10)
+    }.collectAsState(initial = emptyList())
     val primaryColor = MaterialTheme.colorScheme.primary
     val secondaryColor = MaterialTheme.colorScheme.secondary
 
-    // Stream real FFT spectrum from rtl_tcp when connected.
-    LaunchedEffect(rtlConnected, tunedFreqHz) {
+    LaunchedEffect(listenAudio) {
+        audioPlayer.muted = !listenAudio
+    }
+
+    // Stream real FFT spectrum + optional live demodulated audio from rtl_tcp when connected.
+    LaunchedEffect(rtlConnected, tunedFreqHz, listenAudio) {
         if (!rtlConnected) return@LaunchedEffect
         val rate = if (tunedFreqHz == 1_090_000_000L) 2_000_000 else 2_048_000
         withContext(Dispatchers.IO) {
@@ -264,6 +292,12 @@ private fun HomeMonitorTab(
                 } else {
                     val bins = dspEngine.readSpectrumDbfs(tunedFreqHz, rate)
                     val ovl = dspEngine.isAdcOverloaded()
+                    if (listenAudio) {
+                        val mod = if (tunedFreqHz in 118_000_000..137_000_000) 0 else 1
+                        val bw = if (mod == 0) 25_000 else 12_500
+                        dspEngine.demodulateAudio(tunedFreqHz, tunedFreqHz, rate, mod, bw)
+                            ?.let { audioPlayer.writeFloatPcm(it) }
+                    }
                     val cc = if (bins != null) {
                         val hits = dspEngine.detectCloseCall(bins, tunedFreqHz, rate)
                         if (hits.isNotEmpty()) "Close Call: ${"%.3f".format(hits[0] / 1_000_000.0)} MHz" else null
@@ -297,7 +331,7 @@ private fun HomeMonitorTab(
             } else if (tunedFreqHz == 1_090_000_000L) {
                 peakReadout = "1090 MHz ADS-B Mode-S RX active"
             }
-            delay(160L)
+            delay(if (listenAudio) 40L else 160L)
         }
     }
 
@@ -436,16 +470,90 @@ private fun HomeMonitorTab(
             )
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             listOf("HOME", "CITY", "DESERT", "CAMP").forEach { mode ->
-                if (activeMode == mode) Button(onClick = { onModeChange(mode) }) { Text(mode, fontSize = 11.sp) }
-                else OutlinedButton(onClick = { onModeChange(mode) }) { Text(mode, fontSize = 11.sp) }
+                if (activeMode == mode) Button(onClick = { onModeChange(mode) }) { Text(mode, fontSize = 10.sp) }
+                else OutlinedButton(onClick = { onModeChange(mode) }) { Text(mode, fontSize = 10.sp) }
+            }
+            Spacer(Modifier.weight(1f))
+            if (rtlConnected) {
+                if (listenAudio) {
+                    Button(onClick = { listenAudio = false }) { Text("Mute", fontSize = 11.sp) }
+                } else {
+                    OutlinedButton(onClick = { listenAudio = true }) { Text("Listen", fontSize = 11.sp) }
+                }
             }
         }
 
         LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            items(watchList) { line ->
-                Text(line, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
+            if (recentLogs.isNotEmpty()) {
+                items(recentLogs) { tx ->
+                    Text(
+                        "${"%.3f".format(tx.freqHz / 1_000_000.0)} MHz · ${tx.channelLabel} — ${tx.transcript}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = if (tx.urgency == "EMERGENCY") Color(0xFFFF8A8A) else MaterialTheme.colorScheme.onBackground
+                    )
+                }
+            } else {
+                items(watchList) { line ->
+                    Text(line, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PresetsTab(onTunePreset: (Long, String) -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val presets by remember {
+        AirwaveDatabaseProvider.get(ctx).presetDao().observeAll()
+    }.collectAsState(initial = emptyList())
+
+    Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("UK / EU / North Africa Presets (${presets.size})", fontWeight = FontWeight.SemiBold)
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(presets, key = { it.id }) { p ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "${"%.4f".format(p.freqHz / 1_000_000.0)} MHz · ${p.label}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            color = if (p.lockedOut) Color(0xFF6C7783) else MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            "${p.band} · ${p.modulation} · ${p.regionsCsv}${if (p.priority) " · PRIORITY" else ""}",
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (p.modulation != "TELEMETRY") {
+                            OutlinedButton(onClick = { onTunePreset(p.freqHz, p.label) }) {
+                                Text("Tune", fontSize = 11.sp)
+                            }
+                        }
+                        OutlinedButton(onClick = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    AirwaveDatabaseProvider.get(ctx).presetDao().setLockout(p.id, !p.lockedOut)
+                                }
+                            }
+                        }) {
+                            Text(if (p.lockedOut) "Unlock" else "Lock", fontSize = 11.sp)
+                        }
+                    }
+                }
             }
         }
     }
@@ -573,15 +681,22 @@ private fun OverlandSyncTab(
             OutlinedButton(onClick = {
                 scope.launch {
                     val nowIso = Instant.now().toString()
+                    val cuuid = "emu-${UUID.randomUUID().toString().take(12)}"
                     withContext(Dispatchers.IO) {
+                        val samples = FloatArray(16_000) { i ->
+                            val t = i / 16_000.0
+                            (0.35 * sin(2.0 * Math.PI * 520.0 * t) * (0.5 + 0.5 * sin(2.0 * Math.PI * 4.0 * t))).toFloat()
+                        }
+                        val wavFile = File(ctx.filesDir, "audio/${cuuid}_denoised.wav")
+                        WavAudioWriter.writePcm16Wav(wavFile, samples, 16_000)
                         AirwaveDatabaseProvider.get(ctx).transmissionDao().upsert(
                             TransmissionEntity(
-                                clientUuid = "emu-${UUID.randomUUID().toString().take(12)}",
+                                clientUuid = cuuid,
                                 tripId = "trip-morocco-atlas-2026",
                                 threadId = "thr-emu",
                                 startedUtc = nowIso,
                                 endedUtc = nowIso,
-                                durationMs = 4500L,
+                                durationMs = 1000L,
                                 freqHz = tunedFreqHz,
                                 modulation = if (tunedFreqHz in 118_000_000..137_000_000) "AM" else "NFM",
                                 bandwidthHz = 12500,
@@ -597,12 +712,13 @@ private fun OverlandSyncTab(
                                 headingDeg = 140.0,
                                 speedMps = 12.0,
                                 gpsAccuracyM = 4.0,
-                                transcript = "Emulator test transmission synced from Android AVD via WorkManager."
+                                transcript = "Emulator test transmission with WAV audio synced from Android AVD via WorkManager.",
+                                denoisedAudioPath = wavFile.absolutePath
                             )
                         )
                     }
                     refreshPending()
-                    statusMsg = "Logged sample transmission to Room. Tap Sync Now!"
+                    statusMsg = "Logged sample tx + WAV clip to Room. Tap Sync Now!"
                     onStatusMessage(statusMsg)
                 }
             }) { Text("Log Sample Tx") }

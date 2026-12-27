@@ -361,6 +361,56 @@ def retranscribe_transmission(tx_id: int) -> dict[str, Any]:
     return _row_to_dict(updated)
 
 
+@router.get("/transmissions/{tx_id}/rssi-trend")
+def rssi_trend(tx_id: int, freq_tolerance_hz: int = Query(default=5000, ge=100, le=100000)) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT freq_hz, channel_label FROM transmissions WHERE id = ?", (tx_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transmission not found")
+        freq_hz = int(row["freq_hz"])
+        pts = conn.execute(
+            """
+            SELECT id, started_utc, rssi_db, snr_db, lat, lon
+            FROM transmissions
+            WHERE freq_hz BETWEEN ? AND ? AND rssi_db IS NOT NULL
+            ORDER BY started_utc ASC
+            LIMIT 40
+            """,
+            (freq_hz - freq_tolerance_hz, freq_hz + freq_tolerance_hz),
+        ).fetchall()
+    return {
+        "freq_hz": freq_hz,
+        "channel_label": row["channel_label"],
+        "points": [dict(p) for p in pts],
+    }
+
+
+@router.delete("/transmissions/{tx_id}")
+def delete_transmission(tx_id: int) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT raw_audio_path, denoised_audio_path FROM transmissions WHERE id = ?",
+            (tx_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transmission not found")
+
+        audio_dir = get_audio_dir().resolve()
+        removed_files: list[str] = []
+        for rel in (row["raw_audio_path"], row["denoised_audio_path"]):
+            if not rel:
+                continue
+            target = (audio_dir / rel).resolve()
+            if target.parent == audio_dir and target.is_file():
+                target.unlink()
+                removed_files.append(rel)
+
+        conn.execute("DELETE FROM transmissions WHERE id = ?", (tx_id,))
+
+    broker.publish("transmission_deleted", {"tx_id": tx_id})
+    return {"deleted_id": tx_id, "removed_audio_files": removed_files}
+
+
 def _fetch_export_rows(
     q: str | None,
     min_lat: float | None,

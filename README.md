@@ -111,7 +111,7 @@ python3 tools/virtual_rtltcp.py --host 0.0.0.0 --port1 1234 --port2 1235
 
 ### 4. Run All Automated Tests
 ```bash
-# C++20 DSP Core + ADS-B/APRS/AIS + VoicePipeline + rtl_tcp loopback (14 tests)
+# C++20 DSP Core + ADS-B/APRS/AIS + VoicePipeline + Geofence/CTCSS/TPMS + rtl_tcp loopback (18 tests)
 cmake -S dsp-core -B dsp-core/build -DBUILD_TESTING=ON
 cmake --build dsp-core/build
 ctest --test-dir dsp-core/build --output-on-failure
@@ -119,9 +119,14 @@ ctest --test-dir dsp-core/build --output-on-failure
 # C++20 <-> Virtual Dual RTL2832U end-to-end integration (4 tests)
 python3 -m unittest tools/test_virtual_rtltcp.py -v
 
-# Self-Hosted Server, Sync API, Simulator & Bearer Auth (6 tests)
+# Self-Hosted Server, Sync API, Stats, Delete, Simulator & Bearer Auth (7 tests)
 PYTHONPATH=server python3 -m unittest discover -s server/tests -v
 ```
+
+### Documentation & Emulator Routes
+* [`docs/architecture.md`](docs/architecture.md) — End-to-end system diagram, dual-dongle role matrix, threading & sync design.
+* [`docs/hardware-and-compliance.md`](docs/hardware-and-compliance.md) — `SMA-KE` dual-stick wiring, Android Auto USB-OTG rules, 4x4 RFI checklist, and UK/EU/Morocco band notes.
+* [`docs/gpx-routes/morocco_overland.gpx`](docs/gpx-routes/morocco_overland.gpx) & [`docs/gpx-routes/uk_channel_coast.gpx`](docs/gpx-routes/uk_channel_coast.gpx) — Ready-to-load GPX tracks for Android Studio Emulator → Extended Controls → Location.
 
 ### Android Studio Build
 ```bash

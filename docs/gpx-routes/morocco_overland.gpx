@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="Airwave Log" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk>
+    <name>Atlas and Merzouga Overland Route</name>
+    <trkseg>
+      <trkpt lat="31.6295" lon="-7.9811"><ele>466</ele><time>2026-12-26T07:00:00Z</time></trkpt>
+      <trkpt lat="31.5010" lon="-7.6900"><ele>980</ele><time>2026-12-26T07:40:00Z</time></trkpt>
+      <trkpt lat="31.3450" lon="-7.4200"><ele>1780</ele><time>2026-12-26T08:15:00Z</time></trkpt>
+      <trkpt lat="31.1200" lon="-7.1800"><ele>1520</ele><time>2026-12-26T08:55:00Z</time></trkpt>
+      <trkpt lat="30.9335" lon="-6.9370"><ele>1150</ele><time>2026-12-26T09:30:00Z</time></trkpt>
+      <trkpt lat="31.1800" lon="-6.3500"><ele>1280</ele><time>2026-12-26T10:15:00Z</time></trkpt>
+      <trkpt lat="31.3620" lon="-5.8510"><ele>1340</ele><time>2026-12-26T11:00:00Z</time></trkpt>
+      <trkpt lat="31.4980" lon="-4.5320"><ele>960</ele><time>2026-12-26T13:15:00Z</time></trkpt>
+      <trkpt lat="31.1850" lon="-4.1120"><ele>745</ele><time>2026-12-26T14:20:00Z</time></trkpt>
+      <trkpt lat="31.1024" lon="-4.0118"><ele>720</ele><time>2026-12-26T15:00:00Z</time></trkpt>
+    </trkseg>
+  </trk>
+</gpx>

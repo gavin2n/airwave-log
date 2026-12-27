@@ -75,6 +75,36 @@ def list_rfi_masks() -> dict:
     return {"items": items}
 
 
+@app.get("/api/v1/stats/bands")
+def stats_bands() -> dict:
+    with get_conn() as conn:
+        by_band = conn.execute(
+            """
+            SELECT band,
+                   COUNT(*) AS count,
+                   SUM(CASE WHEN urgency = 'EMERGENCY' THEN 1 ELSE 0 END) AS emergency,
+                   SUM(CASE WHEN urgency = 'WATCH' THEN 1 ELSE 0 END) AS watch,
+                   ROUND(AVG(rssi_db), 1) AS avg_rssi_db
+            FROM transmissions
+            GROUP BY band
+            ORDER BY count DESC
+            """
+        ).fetchall()
+        top_freqs = conn.execute(
+            """
+            SELECT freq_hz, channel_label, band, COUNT(*) AS count
+            FROM transmissions
+            GROUP BY freq_hz
+            ORDER BY count DESC, freq_hz ASC
+            LIMIT 10
+            """
+        ).fetchall()
+    return {
+        "by_band": [dict(r) for r in by_band],
+        "top_frequencies": [dict(r) for r in top_freqs],
+    }
+
+
 @app.get("/api/v1/events")
 async def sse_events(request: Request) -> StreamingResponse:
     q = broker.subscribe()

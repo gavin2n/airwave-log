@@ -433,6 +433,34 @@
         .map((t) => `<li>${escapeHtml(t.source)} · ${escapeHtml(t.callsign_or_name || t.target_id)}</li>`)
         .join("");
     }
+
+    el("insp-status-msg").classList.add("hidden");
+
+    // RSSI proximity / approach sparkline (+/- 5 kHz)
+    const sparkEl = el("insp-rssi-spark");
+    try {
+      const trend = await fetchJson(`/api/v1/transmissions/${detail.id}/rssi-trend`);
+      const pts = trend.points || [];
+      if (pts.length < 2) {
+        sparkEl.textContent = pts.length === 1 ? `${Number(pts[0].rssi_db).toFixed(1)} dB (single hit)` : "No RSSI samples";
+      } else {
+        const vals = pts.map((p) => Number(p.rssi_db));
+        const minV = Math.min(...vals);
+        const maxV = Math.max(...vals);
+        const span = Math.max(1, maxV - minV);
+        const coords = pts.map((p, idx) => {
+          const x = (idx / (pts.length - 1)) * 180;
+          const y = 24 - ((Number(p.rssi_db) - minV) / span) * 20;
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        }).join(" ");
+        const lastDb = vals[vals.length - 1];
+        const delta = lastDb - vals[0];
+        const arrow = delta > 1 ? "↗" : delta < -1 ? "↘" : "→";
+        sparkEl.innerHTML = `<svg viewBox="0 0 180 28" preserveAspectRatio="none"><polyline fill="none" stroke="#38b2ac" stroke-width="1.8" points="${coords}" /></svg><span>${minV.toFixed(0)} → ${lastDb.toFixed(0)} dB ${arrow} (${pts.length} hits)</span>`;
+      }
+    } catch {
+      sparkEl.textContent = "—";
+    }
   }
 
   function drawMap() {
@@ -687,6 +715,12 @@
         </div>`
       )
       .join("");
+    const bandEntries = Object.entries(d.by_band || {}).sort((a, b) => b[1] - a[1]);
+    const maxBand = Math.max(1, ...bandEntries.map(([, c]) => c));
+    const bandBarsHtml = bandEntries.map(([b, c]) => {
+      const pct = Math.round((c / maxBand) * 100);
+      return `<div class="band-bar-row"><span>${escapeHtml(b)}</span><div class="band-bar-track"><div class="band-bar-fill" style="width:${pct}%"></div></div><span>${c}</span></div>`;
+    }).join("");
     body.innerHTML = `
       <p class="digest-summary">${escapeHtml(d.summary)}</p>
       <div class="digest-grid">
@@ -694,6 +728,7 @@
         <div class="digest-stat"><strong>${d.by_urgency.EMERGENCY || 0}</strong><span>Emergency</span></div>
         <div class="digest-stat"><strong>${d.rfi_masks_stored}</strong><span>RFI Masks</span></div>
       </div>
+      ${bandBarsHtml ? `<h3>Activity by Band</h3><div class="band-bars">${bandBarsHtml}</div>` : ""}
       <h3>Key Alerts &amp; Watch Events</h3>
       ${highlightsHtml || '<p class="muted">No emergency or watch events in this session.</p>'}
     `;
@@ -855,6 +890,38 @@
       el("insp-star-btn").textContent = updated.starred ? "★" : "☆";
       loadData(false);
     });
+    el("insp-retranscribe-btn").addEventListener("click", async () => {
+      if (!state.selectedTxDetail) return;
+      const msgEl = el("insp-status-msg");
+      msgEl.classList.remove("hidden");
+      msgEl.textContent = "Requesting Whisper re-transcription…";
+      try {
+        const res = await fetch(`/api/v1/transmissions/${state.selectedTxDetail.id}/retranscribe`, { method: "POST" });
+        const payload = await res.json();
+        if (!res.ok) {
+          msgEl.textContent = payload.detail || `HTTP ${res.status}`;
+          return;
+        }
+        msgEl.textContent = "Updated via server Whisper!";
+        selectTransmission(state.selectedTxDetail.id);
+        loadData(false);
+      } catch (err) {
+        msgEl.textContent = `Re-transcribe failed: ${err.message}`;
+      }
+    });
+    el("insp-delete-btn").addEventListener("click", async () => {
+      if (!state.selectedTxDetail) return;
+      const id = state.selectedTxDetail.id;
+      const res = await fetch(`/api/v1/transmissions/${id}`, { method: "DELETE" });
+      if (res.ok) {
+        el("inspector").classList.add("hidden");
+        state.selectedTxId = null;
+        state.selectedTxDetail = null;
+        await loadSyncStatus();
+        await loadTrips();
+        await loadData(true);
+      }
+    });
     el("insp-notes-save").addEventListener("click", async () => {
       if (!state.selectedTxDetail) return;
       const notes = el("insp-notes-input").value;
@@ -865,6 +932,38 @@
       });
       el("insp-notes-save").textContent = "Saved";
       setTimeout(() => { el("insp-notes-save").textContent = "Save"; }, 1000);
+    });
+
+    // Keyboard shortcuts (ignored while typing inside input/textarea/select)
+    window.addEventListener("keydown", (e) => {
+      const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+      if (tag === "input" || tag === "textarea" || tag === "select") {
+        if (e.key === "Escape") e.target.blur();
+        return;
+      }
+      if (e.key === "/") {
+        e.preventDefault();
+        el("search-input").focus();
+      } else if (e.key === "Escape") {
+        el("digest-modal").classList.add("hidden");
+        el("rigs-modal").classList.add("hidden");
+        el("inspector").classList.add("hidden");
+        state.selectedTxId = null;
+        renderFeed();
+        drawMap();
+      } else if (e.key === "j" || e.key === "k") {
+        if (!state.transmissions.length) return;
+        const curIdx = state.transmissions.findIndex((t) => t.id === state.selectedTxId);
+        const nextIdx = e.key === "j"
+          ? Math.min(state.transmissions.length - 1, curIdx + 1)
+          : Math.max(0, curIdx <= 0 ? 0 : curIdx - 1);
+        selectTransmission(state.transmissions[nextIdx].id);
+      } else if (e.key === "s" && state.selectedTxDetail) {
+        el("insp-star-btn").click();
+      } else if (e.key === " " && !el("audio-bar").classList.contains("hidden") && state.selectedTxDetail) {
+        e.preventDefault();
+        el("audio-play-btn").click();
+      }
     });
 
     // Audio player
@@ -1043,6 +1142,7 @@ python3 tools/sdr_simulator.py --server ${escapeHtml(serverOrigin)} --route moro
     es.addEventListener("sync_batch", refresh);
     es.addEventListener("audio_uploaded", refresh);
     es.addEventListener("transmission_updated", refresh);
+    es.addEventListener("transmission_deleted", refresh);
     es.onerror = () => {
       // EventSource reconnects automatically.
     };
