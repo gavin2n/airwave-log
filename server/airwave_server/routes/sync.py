@@ -193,6 +193,17 @@ def sync_batch(payload: SyncBatchRequest, _: None = Depends(require_sync_auth)) 
                 ),
             )
 
+        def _ensure_trip_exists(tid: str | None, started_utc: str, mode: str = "HOME") -> None:
+            if not tid:
+                return
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO trips (id, device_id, name, mode, region, started_utc, notes)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (tid, payload.device.id, tid, mode, "AUTO", started_utc, "Auto-created on sync"),
+            )
+
         for tx in payload.transmissions:
             existing = conn.execute(
                 "SELECT id, raw_audio_path, denoised_audio_path FROM transmissions WHERE client_uuid = ?",
@@ -207,6 +218,7 @@ def sync_batch(payload: SyncBatchRequest, _: None = Depends(require_sync_auth)) 
                 continue
 
             trip_id = tx.trip_id or (payload.trip.id if payload.trip else None)
+            _ensure_trip_exists(trip_id, tx.started_utc, tx.mode)
             ended_utc = tx.ended_utc or tx.started_utc
             analysis = analyze_transmission(tx.transcript, band=tx.band, freq_hz=tx.freq_hz)
             thread_id = assign_thread_id(conn, tx.freq_hz, tx.started_utc)
@@ -263,6 +275,8 @@ def sync_batch(payload: SyncBatchRequest, _: None = Depends(require_sync_auth)) 
                 missing_audio_uuids.append(tx.client_uuid)
 
         for tp in payload.telemetry_points:
+            tp_trip_id = tp.trip_id or (payload.trip.id if payload.trip else None)
+            _ensure_trip_exists(tp_trip_id, tp.observed_utc)
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO telemetry_points (
@@ -273,7 +287,7 @@ def sync_batch(payload: SyncBatchRequest, _: None = Depends(require_sync_auth)) 
                 (
                     tp.client_uuid,
                     payload.device.id,
-                    tp.trip_id or (payload.trip.id if payload.trip else None),
+                    tp_trip_id,
                     tp.source.upper(),
                     tp.target_id,
                     tp.callsign_or_name,
@@ -292,6 +306,8 @@ def sync_batch(payload: SyncBatchRequest, _: None = Depends(require_sync_auth)) 
                 tel_duplicates += 1
 
         for pt in payload.track_points:
+            pt_trip_id = pt.trip_id or (payload.trip.id if payload.trip else None)
+            _ensure_trip_exists(pt_trip_id, pt.observed_utc)
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO track_points (
@@ -300,7 +316,7 @@ def sync_batch(payload: SyncBatchRequest, _: None = Depends(require_sync_auth)) 
                 """,
                 (
                     payload.device.id,
-                    pt.trip_id or (payload.trip.id if payload.trip else None),
+                    pt_trip_id,
                     pt.observed_utc,
                     pt.lat,
                     pt.lon,
