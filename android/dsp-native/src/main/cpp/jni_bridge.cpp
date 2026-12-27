@@ -7,6 +7,7 @@
 #include "airwavelog/fft_engine.hpp"
 #include "airwavelog/iq_source.hpp"
 #include "airwavelog/scanner.hpp"
+#include "airwavelog/telemetry_decoders.hpp"
 
 namespace {
 
@@ -152,6 +153,70 @@ Java_com_airwavelog_dsp_NativeDspEngine_nativeDetectCloseCall(
     jlongArray out = env->NewLongArray(static_cast<jsize>(freqs.size()));
     if (!freqs.empty()) env->SetLongArrayRegion(out, 0, static_cast<jsize>(freqs.size()), freqs.data());
     return out;
+}
+
+JNIEXPORT void JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeCloseSource(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr) {
+    auto* handle = reinterpret_cast<EngineHandle*>(ptr);
+    if (handle && handle->source) {
+        handle->source->close();
+        handle->source.reset();
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeSetCenterFreq(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr, jlong freqHz) {
+    auto* handle = reinterpret_cast<EngineHandle*>(ptr);
+    return (handle && handle->source && handle->source->set_center_freq(static_cast<uint64_t>(freqHz)))
+               ? JNI_TRUE
+               : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeSetSampleRate(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr, jint rateHz) {
+    auto* handle = reinterpret_cast<EngineHandle*>(ptr);
+    return (handle && handle->source && handle->source->set_sample_rate(static_cast<uint32_t>(rateHz)))
+               ? JNI_TRUE
+               : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeSetGainTenthsDb(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr, jint gainTenthsDb) {
+    auto* handle = reinterpret_cast<EngineHandle*>(ptr);
+    return (handle && handle->source && handle->source->set_gain_tenths_db(static_cast<int32_t>(gainTenthsDb)))
+               ? JNI_TRUE
+               : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeSetPpmOffset(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr, jint ppm) {
+    auto* handle = reinterpret_cast<EngineHandle*>(ptr);
+    return (handle && handle->source && handle->source->set_ppm_offset(static_cast<int32_t>(ppm)))
+               ? JNI_TRUE
+               : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_airwavelog_dsp_NativeDspEngine_nativeDetectAdsbCallsign(
+    JNIEnv* env, jobject /*thiz*/, jlong ptr) {
+    auto* handle = reinterpret_cast<EngineHandle*>(ptr);
+    if (!handle || !handle->source || !handle->source->is_open()) return nullptr;
+    airwavelog::IqBlock block;
+    if (!handle->source->read_block(16384, block)) return nullptr;
+    const auto frames = airwavelog::AdsbDecoder::detect_preambles_iq(block.samples);
+    for (const auto& fr : frames) {
+        const auto msg = airwavelog::AdsbDecoder::decode_df17(fr);
+        if (msg.has_value() && !msg->callsign.empty()) {
+            const std::string out = airwavelog::AdsbDecoder::format_icao(msg->icao) + " " + msg->callsign;
+            return env->NewStringUTF(out.c_str());
+        }
+    }
+    return nullptr;
 }
 
 }  // extern "C"

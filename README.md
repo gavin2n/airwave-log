@@ -81,25 +81,50 @@ In a second terminal, stream simulated Morocco overland or UK Channel traffic st
 python3 tools/sdr_simulator.py --server http://127.0.0.1:8765 --route morocco --count 4 --interval 2.0
 ```
 
-### Run Tests
+---
+
+## Testing Without Hardware (Android Emulator + Android Auto DHU + Virtual Dual RTL2832U)
+
+You can test the **entire stack end-to-end** on your computer before your dongles arrive:
+
+### 1. Start the Self-Hosted Web Hub
 ```bash
-# C++20 DSP Core + ADS-B/APRS/AIS decoders + VoicePipeline + rtl_tcp loopback (14 tests)
+AIRWAVE_SEED_DEMO=1 docker compose up --build
+# Or local Python:
+AIRWAVE_SEED_DEMO=1 PYTHONPATH=server python3 -m uvicorn airwave_server.main:app --host 0.0.0.0 --port 8765
+```
+
+### 2. Start the Virtual Dual RTL2832U Emulator
+```bash
+python3 tools/virtual_rtltcp.py --host 0.0.0.0 --port1 1234 --port2 1235
+```
+* **Stick #1 (`:1234`):** Marine Ch 16/67 NFM, Aviation Guard 121.5 AM, London Info, PMR446 Ch 8, CEPT CB Ch 19.
+* **Stick #2 (`:1235`):** Permanent vehicle RFI spurs (`446.048` / `145.125 MHz`), periodic Close Call desert pop-up (`446.15625 MHz`), and genuine **1090 MHz ADS-B Mode-S DF17** IQ pulses (`KLM1023`, `4840D6`).
+* Replay a real recorded `.cu8` IQ capture with `--cu8-file path/to/capture.cu8`.
+
+### 3. Run the Multi-ABI Android APK in Android Studio Emulator
+1. Download **`airwave-log-debug-apk`** from the latest green GitHub Actions run (includes both **`arm64-v8a`** and **`x86_64`** native libraries!).
+2. Drag the APK onto a running Android Emulator (`Pixel Tablet` / `10.1" Tablet`).
+3. In **Home Monitor**, connect to `10.0.2.2:1234` (or `10.0.2.2:1235` for RFI spurs / Close Call / `1090 ADS-B` `KLM1023` decode!).
+4. In **Overland & Sync**, leave Server URL at `http://10.0.2.2:8765` → tap **Test** → **Log Sample Tx** → **Sync Now** and watch it appear live in `http://localhost:8765` via SSE.
+5. **Android Auto DHU:** Install *Android Auto Desktop Head Unit Emulator* in Android Studio SDK Tools, run `adb forward tcp:5277 tcp:5277`, start DHU, and test Airwave Log's Media3 profiles and steering-wheel controls.
+
+### 4. Run All Automated Tests
+```bash
+# C++20 DSP Core + ADS-B/APRS/AIS + VoicePipeline + rtl_tcp loopback (14 tests)
 cmake -S dsp-core -B dsp-core/build -DBUILD_TESTING=ON
 cmake --build dsp-core/build
 ctest --test-dir dsp-core/build --output-on-failure
+
+# C++20 <-> Virtual Dual RTL2832U end-to-end integration (4 tests)
+python3 -m unittest tools/test_virtual_rtltcp.py -v
 
 # Self-Hosted Server, Sync API, Simulator & Bearer Auth (6 tests)
 PYTHONPATH=server python3 -m unittest discover -s server/tests -v
 ```
 
----
-
-## Android Client Build
-
-GitHub Actions builds a ready-to-sideload **`airwave-log-debug-apk`** artifact on every push/PR to `main` or `feat/**`. You can also open `android/` in **Android Studio** (SDK 35, NDK 27.2, CMake 3.22.1) or run:
-
+### Android Studio Build
 ```bash
 cd android && gradle :app:assembleDebug
 ```
-
-Point the **Overland & Sync** tab at your self-hosted server URL (LAN IP, Tailscale, or WireGuard address) and tap **Test** → **Sync Now**. See [`shared/sync-protocol.md`](shared/sync-protocol.md) for the exact sync contract.
+See [`shared/sync-protocol.md`](shared/sync-protocol.md) for the exact sync contract.

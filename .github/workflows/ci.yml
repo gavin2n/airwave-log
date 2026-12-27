@@ -17,6 +17,8 @@ jobs:
           cmake --build dsp-core/build -j$(nproc)
       - name: Run CTest
         run: ctest --test-dir dsp-core/build --output-on-failure
+      - name: Run Virtual RTL2832U integration tests
+        run: python3 -m unittest tools/test_virtual_rtltcp.py -v
 
   server:
     runs-on: ubuntu-latest

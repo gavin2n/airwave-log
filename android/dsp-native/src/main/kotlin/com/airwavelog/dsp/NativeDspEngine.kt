@@ -34,6 +34,18 @@ class NativeDspEngine : Closeable {
     fun detectCloseCall(spectrumDbfs: FloatArray, centerFreqHz: Long, sampleRateHz: Int = 2_048_000): LongArray =
         nativeDetectCloseCall(handle, spectrumDbfs, centerFreqHz, sampleRateHz)
 
+    fun closeSource() = nativeCloseSource(handle)
+
+    fun setCenterFreq(freqHz: Long): Boolean = nativeSetCenterFreq(handle, freqHz)
+
+    fun setSampleRate(rateHz: Int): Boolean = nativeSetSampleRate(handle, rateHz)
+
+    fun setGainTenthsDb(gainTenthsDb: Int): Boolean = nativeSetGainTenthsDb(handle, gainTenthsDb)
+
+    fun setPpmOffset(ppm: Int): Boolean = nativeSetPpmOffset(handle, ppm)
+
+    fun detectAdsbCallsign(): String? = nativeDetectAdsbCallsign(handle)
+
     override fun close() {
         if (handle != 0L) {
             nativeDestroy(handle)
@@ -52,6 +64,12 @@ class NativeDspEngine : Closeable {
     private external fun nativeCalibrateRfiFrame(ptr: Long, spectrumDbfs: FloatArray, centerFreqHz: Long, sampleRateHz: Int)
     private external fun nativeFinalizeRfiMask(ptr: Long): LongArray
     private external fun nativeDetectCloseCall(ptr: Long, spectrumDbfs: FloatArray, centerFreqHz: Long, sampleRateHz: Int): LongArray
+    private external fun nativeCloseSource(ptr: Long)
+    private external fun nativeSetCenterFreq(ptr: Long, freqHz: Long): Boolean
+    private external fun nativeSetSampleRate(ptr: Long, rateHz: Int): Boolean
+    private external fun nativeSetGainTenthsDb(ptr: Long, gainTenthsDb: Int): Boolean
+    private external fun nativeSetPpmOffset(ptr: Long, ppm: Int): Boolean
+    private external fun nativeDetectAdsbCallsign(ptr: Long): String?
 
     companion object {
         init {

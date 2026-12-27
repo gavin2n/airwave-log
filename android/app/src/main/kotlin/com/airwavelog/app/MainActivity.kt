@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,8 +16,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -29,9 +32,11 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,14 +56,20 @@ import androidx.compose.ui.unit.sp
 import com.airwavelog.data.AirwaveDatabaseProvider
 import com.airwavelog.data.PresetRepository
 import com.airwavelog.data.RfiMaskEntity
+import com.airwavelog.data.TransmissionEntity
+import com.airwavelog.dsp.NativeDspEngine
 import com.airwavelog.sync.AirwaveSyncApi
 import com.airwavelog.sync.SyncScheduler
 import com.airwavelog.sync.SyncWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.time.Instant
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.sin
@@ -103,7 +114,7 @@ class MainActivity : ComponentActivity() {
                 AirwaveClientScreen(
                     nightVision = nightVision,
                     onToggleNightVision = { nightVision = it },
-                    initialServerUrl = prefs.getString(SyncWorker.KEY_SERVER_URL, "http://192.168.1.100:8765").orEmpty(),
+                    initialServerUrl = prefs.getString(SyncWorker.KEY_SERVER_URL, "http://10.0.2.2:8765").orEmpty(),
                     initialToken = prefs.getString(SyncWorker.KEY_API_TOKEN, "").orEmpty(),
                     onSaveSyncConfig = { url, token ->
                         prefs.edit()
@@ -128,7 +139,18 @@ private fun AirwaveClientScreen(
     var tab by remember { mutableIntStateOf(0) }
     var activeMode by remember { mutableStateOf("HOME") }
     var isHolding by remember { mutableStateOf(false) }
-    var lastAction by remember { mutableStateOf("Ready — dual RTL2832U standby") }
+    var lastAction by remember { mutableStateOf("Ready — rtl_tcp or Bench Sim") }
+    var rtlConnected by remember { mutableStateOf(false) }
+    var tunedFreqHz by remember { mutableLongStateOf(156_800_000L) }
+    val dspEngine = remember { NativeDspEngine() }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching { dspEngine.closeSource() }
+            runCatching { dspEngine.close() }
+        }
+    }
+
     val tabs = listOf("Home Monitor", "Car Dash", "Overland & Sync")
 
     Scaffold(
@@ -140,9 +162,14 @@ private fun AirwaveClientScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text("Airwave Log", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                    Text(lastAction, fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = MaterialTheme.colorScheme.secondary)
+                    Text(
+                        lastAction,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Night Red", fontSize = 12.sp, modifier = Modifier.padding(end = 6.dp))
@@ -158,11 +185,17 @@ private fun AirwaveClientScreen(
 
             when (tab) {
                 0 -> HomeMonitorTab(
+                    dspEngine = dspEngine,
                     activeMode = activeMode,
+                    rtlConnected = rtlConnected,
+                    tunedFreqHz = tunedFreqHz,
+                    onRtlConnectedChange = { rtlConnected = it },
+                    onTunedFreqChange = { tunedFreqHz = it },
                     onModeChange = {
                         activeMode = it
                         lastAction = "Mode switched to $it"
-                    }
+                    },
+                    onStatusMessage = { lastAction = it }
                 )
                 1 -> CarDashboardTab(
                     activeMode = activeMode,
@@ -180,6 +213,9 @@ private fun AirwaveClientScreen(
                     }
                 )
                 else -> OverlandSyncTab(
+                    dspEngine = dspEngine,
+                    rtlConnected = rtlConnected,
+                    tunedFreqHz = tunedFreqHz,
                     initialServerUrl = initialServerUrl,
                     initialToken = initialToken,
                     onSaveSyncConfig = onSaveSyncConfig,
@@ -191,15 +227,85 @@ private fun AirwaveClientScreen(
 }
 
 @Composable
-private fun HomeMonitorTab(activeMode: String, onModeChange: (String) -> Unit) {
+private fun HomeMonitorTab(
+    dspEngine: NativeDspEngine,
+    activeMode: String,
+    rtlConnected: Boolean,
+    tunedFreqHz: Long,
+    onRtlConnectedChange: (Boolean) -> Unit,
+    onTunedFreqChange: (Long) -> Unit,
+    onModeChange: (String) -> Unit,
+    onStatusMessage: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var hostPort by remember { mutableStateOf("10.0.2.2:1234") }
     var benchSimEnabled by remember { mutableStateOf(true) }
     var tick by remember { mutableIntStateOf(0) }
+    var peakReadout by remember { mutableStateOf("Bench Sim active") }
+    var overloadFlag by remember { mutableStateOf(false) }
+    var detectedLine by remember { mutableStateOf("") }
     val spectrum = remember { mutableStateListOf<Float>().apply { repeat(96) { add(-85f) } } }
     val primaryColor = MaterialTheme.colorScheme.primary
     val secondaryColor = MaterialTheme.colorScheme.secondary
 
-    LaunchedEffect(benchSimEnabled) {
-        while (benchSimEnabled) {
+    // Stream real FFT spectrum from rtl_tcp when connected.
+    LaunchedEffect(rtlConnected, tunedFreqHz) {
+        if (!rtlConnected) return@LaunchedEffect
+        val rate = if (tunedFreqHz == 1_090_000_000L) 2_000_000 else 2_048_000
+        withContext(Dispatchers.IO) {
+            dspEngine.setSampleRate(rate)
+            dspEngine.setCenterFreq(tunedFreqHz)
+        }
+        while (isActive && rtlConnected) {
+            val result = withContext(Dispatchers.IO) {
+                if (tunedFreqHz == 1_090_000_000L) {
+                    val call = dspEngine.detectAdsbCallsign()
+                    Triple<FloatArray?, Boolean, String?>(null, false, call)
+                } else {
+                    val bins = dspEngine.readSpectrumDbfs(tunedFreqHz, rate)
+                    val ovl = dspEngine.isAdcOverloaded()
+                    val cc = if (bins != null) {
+                        val hits = dspEngine.detectCloseCall(bins, tunedFreqHz, rate)
+                        if (hits.isNotEmpty()) "Close Call: ${"%.3f".format(hits[0] / 1_000_000.0)} MHz" else null
+                    } else null
+                    Triple(bins, ovl, cc)
+                }
+            }
+            val bins = result.first
+            overloadFlag = result.second
+            result.third?.let { detectedLine = it }
+            if (bins != null && bins.size >= 96) {
+                var bestIdx = 0
+                var bestDb = -999f
+                val step = bins.size / 96
+                for (i in 0 until 96) {
+                    var maxBin = -120f
+                    val start = i * step
+                    val end = minOf(bins.size, start + step)
+                    for (j in start until end) {
+                        if (bins[j] > maxBin) maxBin = bins[j]
+                        if (bins[j] > bestDb) {
+                            bestDb = bins[j]
+                            bestIdx = j
+                        }
+                    }
+                    spectrum[i] = maxBin.coerceIn(-100f, 0f)
+                }
+                val binHz = rate.toDouble() / bins.size.toDouble()
+                val peakHz = (tunedFreqHz - rate / 2.0) + bestIdx * binHz
+                peakReadout = "Peak ${"%.3f".format(peakHz / 1_000_000.0)} MHz (${"%.1f".format(bestDb)} dBFS)"
+            } else if (tunedFreqHz == 1_090_000_000L) {
+                peakReadout = "1090 MHz ADS-B Mode-S RX active"
+            }
+            delay(160L)
+        }
+    }
+
+    // Fallback synthetic Bench Sim animation when not connected to rtl_tcp.
+    LaunchedEffect(rtlConnected, benchSimEnabled) {
+        if (rtlConnected) return@LaunchedEffect
+        peakReadout = if (benchSimEnabled) "Bench Sim active" else "Spectrum paused"
+        while (!rtlConnected && benchSimEnabled) {
             for (i in 0 until 96) {
                 val base = -88f + abs(sin((i * 0.4 + tick * 0.25).toDouble()).toFloat()) * 8f
                 val peak1 = 36f * exp(-((i - 28f) * (i - 28f)) / 10f)
@@ -211,7 +317,14 @@ private fun HomeMonitorTab(activeMode: String, onModeChange: (String) -> Unit) {
         }
     }
 
-    val sampleLog = listOf(
+    val quickTunes = listOf(
+        "156.800 Marine" to 156_800_000L,
+        "121.500 Air" to 121_500_000L,
+        "446.094 PMR" to 446_100_000L,
+        "1090 ADS-B" to 1_090_000_000L
+    )
+
+    val watchList = listOf(
         "156.800 MHz · Marine Ch 16 · Priority Watch (UK/EU/NAfrica)",
         "121.500 MHz · Aviation Guard · Priority Watch",
         "144.800 MHz · EU APRS Telemetry · Tuner B",
@@ -219,23 +332,80 @@ private fun HomeMonitorTab(activeMode: String, onModeChange: (String) -> Unit) {
         "27.185 MHz · CEPT CB Ch 19 · Road / Truckers"
     )
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // rtl_tcp source bar for Virtual Dual RTL2832U / under-seat Pi box
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = hostPort,
+                onValueChange = { hostPort = it },
+                label = { Text("rtl_tcp host:port") },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = {
+                    if (rtlConnected) {
+                        scope.launch {
+                            withContext(Dispatchers.IO) { dspEngine.closeSource() }
+                            onRtlConnectedChange(false)
+                            onStatusMessage("Disconnected rtl_tcp")
+                        }
+                    } else {
+                        val parts = hostPort.trim().split(":")
+                        val host = parts.getOrNull(0).orEmpty().ifBlank { "10.0.2.2" }
+                        val port = parts.getOrNull(1)?.toIntOrNull() ?: 1234
+                        scope.launch {
+                            onStatusMessage("Connecting $host:$port…")
+                            val ok = withContext(Dispatchers.IO) { dspEngine.openRtlTcp(host, port) }
+                            onRtlConnectedChange(ok)
+                            onStatusMessage(if (ok) "Live rtl_tcp: $host:$port" else "Failed to reach $host:$port")
+                        }
+                    }
+                }
+            ) {
+                Text(if (rtlConnected) "Disconnect" else "Connect")
+            }
+        }
+
+        // Quick-tune chips
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            quickTunes.forEach { (lbl, freq) ->
+                val active = tunedFreqHz == freq
+                if (active) Button(onClick = { onTunedFreqChange(freq) }) { Text(lbl, fontSize = 11.sp) }
+                else OutlinedButton(onClick = { onTunedFreqChange(freq) }) { Text(lbl, fontSize = 11.sp) }
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text("Live RF Spectrum (2.4 MHz Window)", fontWeight = FontWeight.SemiBold)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Bench Sim", fontSize = 11.sp, modifier = Modifier.padding(end = 6.dp))
-                Switch(checked = benchSimEnabled, onCheckedChange = { benchSimEnabled = it })
+            Text(
+                if (overloadFlag) "OVERLOAD · $peakReadout" else peakReadout,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                color = if (overloadFlag) Color(0xFFE05252) else MaterialTheme.colorScheme.onBackground
+            )
+            if (!rtlConnected) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Bench Sim", fontSize = 11.sp, modifier = Modifier.padding(end = 4.dp))
+                    Switch(checked = benchSimEnabled, onCheckedChange = { benchSimEnabled = it })
+                }
             }
         }
 
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(140.dp)
+                .height(132.dp)
                 .background(Color(0xFF0B1117))
         ) {
             val w = size.width
@@ -243,7 +413,7 @@ private fun HomeMonitorTab(activeMode: String, onModeChange: (String) -> Unit) {
             val path = Path()
             spectrum.forEachIndexed { idx, db ->
                 val x = (idx / (spectrum.size - 1f)) * w
-                val norm = ((db + 100f) / 80f).coerceIn(0f, 1f)
+                val norm = ((db + 100f) / 100f).coerceIn(0f, 1f)
                 val y = h - norm * h
                 if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
@@ -256,6 +426,16 @@ private fun HomeMonitorTab(activeMode: String, onModeChange: (String) -> Unit) {
             drawPath(path = path, color = primaryColor, style = Stroke(width = 2.5f))
         }
 
+        if (detectedLine.isNotEmpty()) {
+            Text(
+                "LIVE HIT · $detectedLine",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             listOf("HOME", "CITY", "DESERT", "CAMP").forEach { mode ->
                 if (activeMode == mode) Button(onClick = { onModeChange(mode) }) { Text(mode, fontSize = 11.sp) }
@@ -263,10 +443,9 @@ private fun HomeMonitorTab(activeMode: String, onModeChange: (String) -> Unit) {
             }
         }
 
-        Text("Active Watch Channels (48 regional presets loaded)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(sampleLog) { line ->
-                Text(line, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            items(watchList) { line ->
+                Text(line, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
             }
         }
     }
@@ -321,6 +500,9 @@ private fun CarDashboardTab(
 
 @Composable
 private fun OverlandSyncTab(
+    dspEngine: NativeDspEngine,
+    rtlConnected: Boolean,
+    tunedFreqHz: Long,
     initialServerUrl: String,
     initialToken: String,
     onSaveSyncConfig: (String, String) -> Unit,
@@ -333,18 +515,25 @@ private fun OverlandSyncTab(
     var statusMsg by remember { mutableStateOf("") }
     var unsyncedCount by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(Unit) {
+    suspend fun refreshPending() {
         unsyncedCount = withContext(Dispatchers.IO) {
             AirwaveDatabaseProvider.get(ctx).transmissionDao().countUnsynced()
         }
     }
 
+    LaunchedEffect(Unit) { refreshPending() }
+
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("Self-Hosted Sync Hub · Pending Queue: $unsyncedCount", fontWeight = FontWeight.SemiBold)
+        Text(
+            "In Android Emulator use 10.0.2.2 for host PC (LAN/Tailscale IP on real tablet).",
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.secondary
+        )
         OutlinedTextField(
             value = serverUrl,
             onValueChange = { serverUrl = it },
-            label = { Text("Server URL (LAN / Tailscale / WireGuard)") },
+            label = { Text("Server URL") },
             modifier = Modifier.fillMaxWidth()
         )
         OutlinedTextField(
@@ -383,19 +572,73 @@ private fun OverlandSyncTab(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = {
                 scope.launch {
+                    val nowIso = Instant.now().toString()
                     withContext(Dispatchers.IO) {
-                        AirwaveDatabaseProvider.get(ctx).rfiMaskDao().insert(
-                            RfiMaskEntity(
-                                vehicleName = "Overland 4x4",
-                                calibratedUtc = Instant.now().toString(),
-                                binsJson = """[{"freq_hz":145125000,"power_db":-49.0}]"""
+                        AirwaveDatabaseProvider.get(ctx).transmissionDao().upsert(
+                            TransmissionEntity(
+                                clientUuid = "emu-${UUID.randomUUID().toString().take(12)}",
+                                tripId = "trip-morocco-atlas-2026",
+                                threadId = "thr-emu",
+                                startedUtc = nowIso,
+                                endedUtc = nowIso,
+                                durationMs = 4500L,
+                                freqHz = tunedFreqHz,
+                                modulation = if (tunedFreqHz in 118_000_000..137_000_000) "AM" else "NFM",
+                                bandwidthHz = 12500,
+                                channelLabel = "Emulator Bench Log",
+                                band = "PMR446",
+                                mode = "DESERT",
+                                tunerId = "RTL_TCP_EMU",
+                                rssiDb = -52.0,
+                                snrDb = 24.0,
+                                lat = 31.1400,
+                                lon = -4.0200,
+                                altM = 730.0,
+                                headingDeg = 140.0,
+                                speedMps = 12.0,
+                                gpsAccuracyM = 4.0,
+                                transcript = "Emulator test transmission synced from Android AVD via WorkManager."
                             )
                         )
                     }
-                    statusMsg = "Saved RFI calibration mask (ready to sync)."
+                    refreshPending()
+                    statusMsg = "Logged sample transmission to Room. Tap Sync Now!"
                     onStatusMessage(statusMsg)
                 }
-            }) { Text("Save RFI Calibration") }
+            }) { Text("Log Sample Tx") }
+            Spacer(Modifier.width(2.dp))
+            OutlinedButton(onClick = {
+                scope.launch {
+                    val binsJson = withContext(Dispatchers.IO) {
+                        if (rtlConnected && tunedFreqHz != 1_090_000_000L) {
+                            dspEngine.resetRfiMask()
+                            repeat(5) {
+                                val frame = dspEngine.readSpectrumDbfs(tunedFreqHz, 2_048_000)
+                                if (frame != null) dspEngine.calibrateRfiFrame(frame, tunedFreqHz, 2_048_000)
+                            }
+                            val masked = dspEngine.finalizeRfiMask()
+                            val arr = JSONArray()
+                            masked.take(12).forEach { freq ->
+                                arr.put(JSONObject().put("freq_hz", freq).put("power_db", -50.0))
+                            }
+                            arr.toString()
+                        } else {
+                            """[{"freq_hz":446048000,"power_db":-53.4}]"""
+                        }
+                    }
+                    withContext(Dispatchers.IO) {
+                        AirwaveDatabaseProvider.get(ctx).rfiMaskDao().insert(
+                            RfiMaskEntity(
+                                vehicleName = if (rtlConnected) "Live rtl_tcp RFI Cal" else "Overland 4x4 (Sample)",
+                                calibratedUtc = Instant.now().toString(),
+                                binsJson = binsJson
+                            )
+                        )
+                    }
+                    statusMsg = if (rtlConnected) "Calibrated live RFI spurs & queued for sync." else "Saved sample RFI mask (connect rtl_tcp for live scan)."
+                    onStatusMessage(statusMsg)
+                }
+            }) { Text("Calibrate RFI") }
         }
         if (statusMsg.isNotEmpty()) {
             Spacer(Modifier.height(4.dp))

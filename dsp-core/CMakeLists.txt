@@ -34,4 +34,8 @@ if(BUILD_TESTING)
     target_link_libraries(airwave_dsp_tests PRIVATE airwave_dsp_core)
     target_compile_options(airwave_dsp_tests PRIVATE -Wall -Wextra)
     add_test(NAME airwave_dsp_tests COMMAND airwave_dsp_tests)
+
+    add_executable(airwave_rtltcp_probe tools/rtltcp_probe.cpp)
+    target_link_libraries(airwave_rtltcp_probe PRIVATE airwave_dsp_core)
+    target_compile_options(airwave_rtltcp_probe PRIVATE -Wall -Wextra)
 endif()
