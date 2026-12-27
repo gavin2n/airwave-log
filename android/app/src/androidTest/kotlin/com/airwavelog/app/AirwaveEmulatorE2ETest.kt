@@ -7,6 +7,8 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.airwavelog.ai.WavAudioWriter
@@ -14,6 +16,10 @@ import com.airwavelog.data.RfiMaskEntity
 import com.airwavelog.data.TransmissionEntity
 import com.airwavelog.dsp.NativeDspEngine
 import com.airwavelog.sync.AirwaveSyncApi
+import com.airwavelog.sync.CotPublisher
+import com.airwavelog.sync.HeltecTxGuard
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -21,10 +27,15 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import kotlin.math.sin
 
 /**
@@ -214,5 +225,78 @@ class AirwaveEmulatorE2ETest {
 
         val status = api.checkStatus()
         assertTrue("Expected server transmissionCount >= 1", status.transmissionCount >= 1)
+    }
+
+    @Test
+    fun atakCotUdpAndHeltecTxGuard() {
+        // 1. Heltec V4 868/869 MHz self-exclusion & TX blanking guard
+        val guard = HeltecTxGuard(excludeEu868 = true, excludeUs915 = false, blankWindowMs = 800L)
+        assertTrue("Expected EU/UK 869.525 MHz LoRa excluded", guard.shouldSuppress(869_525_000L, nowEpochMs = 10_000L))
+        assertFalse("Expected PMR446 allowed outside blanking window", guard.shouldSuppress(446_006_250L, nowEpochMs = 10_000L))
+        guard.notifyLoRaTxBurst(nowEpochMs = 10_000L)
+        assertTrue("Expected PMR446 suppressed during TX blanking window", guard.shouldSuppress(446_006_250L, nowEpochMs = 10_400L))
+        assertFalse("Expected PMR446 allowed after TX blanking expires", guard.shouldSuppress(446_006_250L, nowEpochMs = 11_000L))
+
+        // 2. Real loopback UDP listener inside Android Emulator acting as ATAK receiver
+        DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { udp ->
+            udp.soTimeout = 5_000
+            val listenPort = udp.localPort
+
+            val receivedFuture = CompletableFuture.supplyAsync {
+                val buf = ByteArray(4096)
+                val pkt = DatagramPacket(buf, buf.size)
+                udp.receive(pkt)
+                String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+            }
+
+            // Exercise the real Compose Sync tab ATAK controls -> CoT Ping button
+            composeRule.onNodeWithText("Sync").performClick()
+            composeRule.onNodeWithText("CoT Host / Multicast")
+                .performScrollTo()
+                .performTextReplacement("127.0.0.1")
+            composeRule.onNodeWithText("Port")
+                .performScrollTo()
+                .performTextReplacement(listenPort.toString())
+            composeRule.onNodeWithText("Save CoT").performScrollTo().performClick()
+            composeRule.onNodeWithText("CoT Ping").performScrollTo().performClick()
+
+            composeRule.waitUntil(timeoutMillis = 8_000) {
+                composeRule.onAllNodesWithText("Sent CoT test ping to 127.0.0.1:$listenPort.", substring = true)
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+
+            val pingXml = receivedFuture.get(5, TimeUnit.SECONDS)
+            assertTrue("Expected airwave-test-ping UID in $pingXml", pingXml.contains("uid=\"airwave-test-ping\""))
+            assertTrue("Expected AIRWAVE-LOG callsign in $pingXml", pingXml.contains("callsign=\"AIRWAVE-LOG\""))
+
+            // 3. Verify CotPublisher EMERGENCY & ADS-B track formatting + XML escaping
+            val pub = CotPublisher(host = "127.0.0.1", port = listenPort, enabled = true)
+            val emergFuture = CompletableFuture.supplyAsync {
+                val buf = ByteArray(4096)
+                val pkt = DatagramPacket(buf, buf.size)
+                udp.receive(pkt)
+                String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+            }
+            val pubRes = pub.publishTransmission(
+                clientUuid = "avd-emerg-1",
+                freqHz = 156_800_000L,
+                modulation = "NFM",
+                band = "MARINE",
+                urgency = "EMERGENCY",
+                transcript = "MAYDAY <test> & \"quote\"",
+                lat = 51.1234,
+                lon = 1.3210,
+                altM = 5.0,
+                headingDeg = 180.0,
+                speedMps = 6.5
+            )
+            assertTrue("Expected UDP CoT send success", pubRes.isSuccess)
+            val emergXml = emergFuture.get(5, TimeUnit.SECONDS)
+            assertTrue("Expected EMERGENCY type b-a-o-tbl in $emergXml", emergXml.contains("type=\"b-a-o-tbl\""))
+            assertTrue("Expected track element in $emergXml", emergXml.contains("<track course=\"180.0\" speed=\"6.5\"/>"))
+            assertTrue("Expected XML escaping in $emergXml", emergXml.contains("&lt;test&gt; &amp; &quot;quote&quot;"))
+            assertEquals("a-n-A-C-F", CotPublisher.mapCotType("ADSB", "NORMAL"))
+            assertEquals("a-n-S", CotPublisher.mapCotType("AIS", "NORMAL"))
+        }
     }
 }

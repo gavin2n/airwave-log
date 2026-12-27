@@ -348,6 +348,9 @@ def run_e2e(
         env["AIRWAVE_WEB_DIR"] = str(SERVER_DIR / "web")
         env["AIRWAVE_SEED_DEMO"] = "0"
         env["ASPNETCORE_URLS"] = f"http://127.0.0.1:{server_port}"
+        cot_port = _free_port() if server_backend == "dotnet" else 0
+        if cot_port:
+            env["AIRWAVE_COT_TCP_PORT"] = str(cot_port)
         env.pop("AIRWAVE_API_TOKEN", None)
         env.pop("AIRWAVE_WHISPER_URL", None)
 
@@ -641,7 +644,127 @@ def run_e2e(
                     headers={"Content-Type": rc_ct},
                 )
                 assert ru_code == 200 and json.loads(ru_raw)["status"] == "ok", f"call-upload failed: {ru_code} {ru_raw!r}"
-                # Remove Rdio upload tx so Playwright UI still expects exactly 1 feed card
+
+                # Virtual ATAK CoT snapshot & live TCP stream verification
+                import xml.etree.ElementTree as ET
+                from http.server import BaseHTTPRequestHandler, HTTPServer
+
+                cot_code, _, cot_raw = _http_request(f"{base_url}/api/v1/export/cot")
+                assert cot_code == 200, f"GET /api/v1/export/cot failed: {cot_code}"
+                cot_root = ET.fromstring(cot_raw.decode("utf-8"))
+                assert cot_root.tag == "events" and len(cot_root.findall("event")) >= 2
+
+                with socket.create_connection(("127.0.0.1", cot_port), timeout=3) as cot_sock:
+                    cot_sock.settimeout(3.0)
+                    snap_xml = cot_sock.recv(65536).decode("utf-8")
+                    assert "a-n-A-C-F" in snap_xml and decoded_callsign in snap_xml, f"CoT snapshot missing ADS-B: {snap_xml}"
+                    assert "b-m-p-s-m" in snap_xml and "FOL-99" in snap_xml, f"CoT snapshot missing TPMS follower: {snap_xml}"
+
+                    # Push an EMERGENCY tx + a Heltec V4 869.525 MHz self-TX spike
+                    _http_json(
+                        f"{base_url}/api/v1/sync/batch",
+                        method="POST",
+                        payload={
+                            "device": batch_payload["device"],
+                            "transmissions": [
+                                {
+                                    "client_uuid": "e2e-cot-mayday",
+                                    "trip_id": "trip-e2e-morocco",
+                                    "started_utc": "2026-12-27T10:15:00Z",
+                                    "freq_hz": 156_800_000,
+                                    "modulation": "NFM",
+                                    "channel_label": "Marine Ch 16",
+                                    "band": "MARINE",
+                                    "mode": "HOME",
+                                    "lat": 35.89,
+                                    "lon": -5.50,
+                                    "transcript": "MAYDAY engine failure in Gibraltar Strait",
+                                },
+                                {
+                                    "client_uuid": "e2e-heltec-self-tx",
+                                    "trip_id": "trip-e2e-morocco",
+                                    "started_utc": "2026-12-27T10:15:05Z",
+                                    "freq_hz": 869_525_000,
+                                    "modulation": "NFM",
+                                    "channel_label": "Close Call",
+                                    "band": "OTHER",
+                                    "mode": "DESERT",
+                                    "lat": 35.89,
+                                    "lon": -5.50,
+                                    "transcript": "EMERGENCY simulated Heltec V4 LoRa self-burst",
+                                },
+                            ],
+                        },
+                    )
+                    live_cot = b""
+                    cot_deadline = time.time() + 3.0
+                    while time.time() < cot_deadline and b"e2e-cot-mayday" not in live_cot:
+                        try:
+                            chunk = cot_sock.recv(8192)
+                            if not chunk:
+                                break
+                            live_cot += chunk
+                        except socket.timeout:
+                            break
+                    live_cot_str = live_cot.decode("utf-8")
+                    assert "airwave-tx-e2e-cot-mayday" in live_cot_str and "b-a-o-tbl" in live_cot_str, (
+                        f"CoT TCP stream missing live EMERGENCY event: {live_cot_str}"
+                    )
+
+                # Virtual Meshtastic HTTP webhook bridge verification (must suppress 869.525 MHz!)
+                mesh_received: list[dict] = []
+
+                class _MeshHandler(BaseHTTPRequestHandler):
+                    def do_POST(self) -> None:  # noqa: N802
+                        length = int(self.headers.get("Content-Length", "0"))
+                        mesh_received.append(json.loads(self.rfile.read(length).decode("utf-8")))
+                        self.send_response(200)
+                        self.end_headers()
+
+                    def log_message(self, _fmt: str, *_args: object) -> None:
+                        return
+
+                mesh_srv = HTTPServer(("127.0.0.1", 0), _MeshHandler)
+                mesh_port = mesh_srv.server_address[1]
+                mesh_thread = threading.Thread(target=mesh_srv.serve_forever, daemon=True)
+                mesh_thread.start()
+                try:
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            str(REPO_ROOT / "tools" / "meshtastic_bridge.py"),
+                            "--server",
+                            base_url,
+                            "--transport",
+                            "http",
+                            "--webhook-url",
+                            f"http://127.0.0.1:{mesh_port}/mesh",
+                            "--min-urgency",
+                            "EMERGENCY",
+                            "--once",
+                        ],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                finally:
+                    mesh_srv.shutdown()
+                    mesh_srv.server_close()
+                    mesh_thread.join(timeout=2)
+
+                mesh_texts = [m["text"] for m in mesh_received]
+                assert any("MAYDAY engine failure in Gibraltar Strait" in t for t in mesh_texts), (
+                    f"Meshtastic bridge missed MAYDAY alert: {mesh_texts}"
+                )
+                assert not any("869.525" in t or "Heltec V4" in t for t in mesh_texts), (
+                    f"Meshtastic bridge failed to suppress Heltec V4 868/869 MHz self-TX: {mesh_texts}"
+                )
+                assert all(len(t.encode("utf-8")) <= 200 for t in mesh_texts), f"LoRa payload >200B: {mesh_texts}"
+                if verbose:
+                    print(f"  [atak+mesh] CoT HTTP+TCP live stream & Meshtastic bridge OK ({len(mesh_texts)} alerts, 868 MHz suppressed)")
+
+                # Remove temporary uploads/txs so Playwright UI still expects exactly 1 feed card
                 _, tlist = _http_json(f"{base_url}/api/v1/transmissions")
                 for item in tlist["items"]:
                     if item["id"] != tx_id:
