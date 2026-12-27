@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -62,6 +63,7 @@ import com.airwavelog.data.RfiMaskEntity
 import com.airwavelog.data.TransmissionEntity
 import com.airwavelog.dsp.NativeDspEngine
 import com.airwavelog.sync.AirwaveSyncApi
+import com.airwavelog.sync.CotPublisher
 import com.airwavelog.sync.SyncScheduler
 import com.airwavelog.sync.SyncWorker
 import kotlinx.coroutines.Dispatchers
@@ -618,8 +620,13 @@ private fun OverlandSyncTab(
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val prefs = remember { ctx.getSharedPreferences(SyncWorker.PREFS_NAME, Context.MODE_PRIVATE) }
     var serverUrl by remember { mutableStateOf(initialServerUrl) }
     var apiToken by remember { mutableStateOf(initialToken) }
+    var cotEnabled by remember { mutableStateOf(prefs.getBoolean("cot_enabled", false)) }
+    var cotHost by remember { mutableStateOf(prefs.getString("cot_host", CotPublisher.DEFAULT_MULTICAST_HOST) ?: CotPublisher.DEFAULT_MULTICAST_HOST) }
+    var cotPort by remember { mutableStateOf(prefs.getInt("cot_port", CotPublisher.DEFAULT_MULTICAST_PORT).toString()) }
+    var heltecExclude868 by remember { mutableStateOf(prefs.getBoolean("heltec_exclude_868", true)) }
     var statusMsg by remember { mutableStateOf("") }
     var unsyncedCount by remember { mutableIntStateOf(0) }
 
@@ -631,7 +638,10 @@ private fun OverlandSyncTab(
 
     LaunchedEffect(Unit) { refreshPending() }
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
         Text("Self-Hosted Sync Hub · Pending Queue: $unsyncedCount", fontWeight = FontWeight.SemiBold)
         Text(
             "In Android Emulator use 10.0.2.2 for host PC (LAN/Tailscale IP on real tablet).",
@@ -755,6 +765,72 @@ private fun OverlandSyncTab(
                     onStatusMessage(statusMsg)
                 }
             }) { Text("Calibrate RFI") }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text("ATAK CoT Feed & Heltec V4 Co-Location", fontWeight = FontWeight.SemiBold)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Send hits to ATAK (UDP CoT)", fontSize = 13.sp)
+            Switch(checked = cotEnabled, onCheckedChange = { enabled ->
+                cotEnabled = enabled
+                prefs.edit().putBoolean("cot_enabled", enabled).apply()
+            })
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedTextField(
+                value = cotHost,
+                onValueChange = { cotHost = it },
+                label = { Text("CoT Host / Multicast") },
+                modifier = Modifier.weight(2f)
+            )
+            OutlinedTextField(
+                value = cotPort,
+                onValueChange = { cotPort = it },
+                label = { Text("Port") },
+                modifier = Modifier.weight(1f)
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Exclude Heltec V4 EU 868 MHz LoRa", fontSize = 13.sp)
+            Switch(checked = heltecExclude868, onCheckedChange = { excl ->
+                heltecExclude868 = excl
+                prefs.edit().putBoolean("heltec_exclude_868", excl).apply()
+            })
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = {
+                val p = cotPort.toIntOrNull()?.coerceIn(1, 65535) ?: CotPublisher.DEFAULT_MULTICAST_PORT
+                cotPort = p.toString()
+                prefs.edit()
+                    .putBoolean("cot_enabled", cotEnabled)
+                    .putString("cot_host", cotHost.trim().ifBlank { CotPublisher.DEFAULT_MULTICAST_HOST })
+                    .putInt("cot_port", p)
+                    .putBoolean("heltec_exclude_868", heltecExclude868)
+                    .apply()
+                statusMsg = "Saved ATAK CoT ($cotHost:$p) & Heltec V4 guard."
+                onStatusMessage(statusMsg)
+            }) { Text("Save CoT") }
+            OutlinedButton(onClick = {
+                val p = cotPort.toIntOrNull()?.coerceIn(1, 65535) ?: CotPublisher.DEFAULT_MULTICAST_PORT
+                val targetHost = cotHost.trim().ifBlank { CotPublisher.DEFAULT_MULTICAST_HOST }
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        CotPublisher(host = targetHost, port = p, enabled = true).sendTestPing()
+                    }
+                    statusMsg = res.fold(
+                        onSuccess = { "Sent CoT test ping to $targetHost:$p." },
+                        onFailure = { "CoT error: ${it.message}" }
+                    )
+                    onStatusMessage(statusMsg)
+                }
+            }) { Text("CoT Ping") }
         }
         if (statusMsg.isNotEmpty()) {
             Spacer(Modifier.height(4.dp))

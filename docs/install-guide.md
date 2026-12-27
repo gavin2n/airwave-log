@@ -58,6 +58,7 @@ curl http://localhost:8765/api/v1/health
 | `AIRWAVE_WHISPER_URL` | *(empty)* | OpenAI-compatible transcription endpoint (e.g. `http://whisper:8000/v1/audio/transcriptions`) for `POST /api/v1/transmissions/{id}/retranscribe`. |
 | `AIRWAVE_WEB_DIR` | `/app/server/web` | Override path to static Web UI files when running outside Docker. |
 | `AIRWAVE_PRESETS_PATH` | `/app/shared/presets/uk_eu_nafrica.json` | Override path to channel presets JSON. |
+| `AIRWAVE_COT_TCP_PORT` | *(0 — disabled)* | Optional TCP port (e.g. `8088`) streaming live CoT XML to ATAK / WinTAK / iTAK. |
 | `ASPNETCORE_URLS` | `http://0.0.0.0:8765` | Listen interface and port. |
 
 ### Optional: Local `faster-whisper` Sidecar

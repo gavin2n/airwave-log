@@ -32,7 +32,10 @@ import com.airwavelog.data.TrackPointEntity
 import com.airwavelog.data.TransmissionEntity
 import com.airwavelog.dsp.DualDongleManager
 import com.airwavelog.dsp.NativeDspEngine
+import com.airwavelog.sync.CotPublisher
+import com.airwavelog.sync.HeltecTxGuard
 import com.airwavelog.sync.SyncScheduler
+import com.airwavelog.sync.SyncWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -44,8 +47,9 @@ import java.util.UUID
 
 /**
  * Foreground service keeping both RTL2832U receivers, live GPS track recording,
- * AudioGatePipeline utterance capture -> Room -> WorkManager sync, thermal guard,
- * and Android Auto RadioSessionBus commands alive behind navigation apps.
+ * AudioGatePipeline utterance capture -> Room -> WorkManager sync, offline ATAK CoT
+ * emission, Heltec V4 868 MHz exclusion guard, thermal guard, and Android Auto
+ * RadioSessionBus commands alive behind navigation apps.
  */
 class RadioForegroundService : LifecycleService() {
     private lateinit var dongleManager: DualDongleManager
@@ -54,6 +58,8 @@ class RadioForegroundService : LifecycleService() {
     private val audioGate = AudioGatePipeline()
     private val audioEncoder: AudioEncoder = Pcm16WavEncoder
     private val transcriber = WhisperTranscriber()
+    private val cotPublisher = CotPublisher()
+    private val heltecGuard = HeltecTxGuard()
 
     @Volatile var batteryTempC: Float = 25f
         private set
@@ -202,36 +208,62 @@ class RadioForegroundService : LifecycleService() {
         audioEncoder.encode(audioFile, pcm16k, 16_000)
         val stt = transcriber.transcribe(pcm16k, band = band, batteryTempC = batteryTempC)
         val (urgency, _) = LocalEntityTagger.classify(stt.text)
-        val loc = lastLocation
+        val prefs = getSharedPreferences(SyncWorker.PREFS_NAME, Context.MODE_PRIVATE)
+        heltecGuard.excludeEu868 = prefs.getBoolean("heltec_exclude_868", true)
+        if (heltecGuard.shouldSuppress(freqHz)) {
+            updateStatusNotification("Suppressed Heltec V4 LoRa band %.3f MHz".format(freqHz / 1_000_000.0))
+            return
+        }
 
-        AirwaveDatabaseProvider.get(this).transmissionDao().upsert(
-            TransmissionEntity(
-                clientUuid = cuuid,
-                tripId = "trip-live-${activeProfile.lowercase()}",
-                threadId = "thr-$band-${freqHz / 1000}",
-                startedUtc = nowIso,
-                endedUtc = nowIso,
-                durationMs = durationMs,
-                freqHz = freqHz,
-                modulation = if (modType == 0) "AM" else "NFM",
-                bandwidthHz = bwHz,
-                channelLabel = "%.3f MHz Live".format(freqHz / 1_000_000.0),
-                band = band,
-                mode = activeProfile,
-                tunerId = "SDR_VOICE",
-                rssiDb = null,
-                snrDb = null,
-                lat = loc?.latitude,
-                lon = loc?.longitude,
-                altM = if (loc?.hasAltitude() == true) loc.altitude else null,
-                headingDeg = if (loc?.hasBearing() == true) loc.bearing.toDouble() else null,
-                speedMps = if (loc?.hasSpeed() == true) loc.speed.toDouble() else null,
-                gpsAccuracyM = if (loc?.hasAccuracy() == true) loc.accuracy.toDouble() else null,
-                transcript = stt.text,
-                urgency = urgency.name,
-                denoisedAudioPath = audioFile.absolutePath
-            )
+        val loc = lastLocation
+        val txEntity = TransmissionEntity(
+            clientUuid = cuuid,
+            tripId = "trip-live-${activeProfile.lowercase()}",
+            threadId = "thr-$band-${freqHz / 1000}",
+            startedUtc = nowIso,
+            endedUtc = nowIso,
+            durationMs = durationMs,
+            freqHz = freqHz,
+            modulation = if (modType == 0) "AM" else "NFM",
+            bandwidthHz = bwHz,
+            channelLabel = "%.3f MHz Live".format(freqHz / 1_000_000.0),
+            band = band,
+            mode = activeProfile,
+            tunerId = "SDR_VOICE",
+            rssiDb = null,
+            snrDb = null,
+            lat = loc?.latitude,
+            lon = loc?.longitude,
+            altM = if (loc?.hasAltitude() == true) loc.altitude else null,
+            headingDeg = if (loc?.hasBearing() == true) loc.bearing.toDouble() else null,
+            speedMps = if (loc?.hasSpeed() == true) loc.speed.toDouble() else null,
+            gpsAccuracyM = if (loc?.hasAccuracy() == true) loc.accuracy.toDouble() else null,
+            transcript = stt.text,
+            urgency = urgency.name,
+            denoisedAudioPath = audioFile.absolutePath
         )
+
+        AirwaveDatabaseProvider.get(this).transmissionDao().upsert(txEntity)
+        if (loc != null && prefs.getBoolean("cot_enabled", false)) {
+            cotPublisher.enabled = true
+            cotPublisher.host = prefs.getString("cot_host", CotPublisher.DEFAULT_MULTICAST_HOST)
+                ?: CotPublisher.DEFAULT_MULTICAST_HOST
+            cotPublisher.port = prefs.getInt("cot_port", CotPublisher.DEFAULT_MULTICAST_PORT)
+            cotPublisher.publishTransmission(
+                clientUuid = cuuid,
+                freqHz = freqHz,
+                modulation = txEntity.modulation,
+                band = band,
+                urgency = urgency.name,
+                transcript = stt.text,
+                lat = loc.latitude,
+                lon = loc.longitude,
+                altM = txEntity.altM,
+                headingDeg = txEntity.headingDeg,
+                speedMps = txEntity.speedMps,
+                observedIso = nowIso
+            )
+        }
         RadioSessionBus.publishNowPlaying(
             freqMhz = freqHz / 1_000_000.0,
             label = band,

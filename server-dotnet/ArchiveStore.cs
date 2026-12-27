@@ -10,14 +10,16 @@ internal sealed class ArchiveStore : IDisposable
     public string AudioDir { get; }
     private readonly SqliteDb _db;
     private readonly SseBroker _broker;
+    private readonly CotBroadcaster? _cot;
 
-    public ArchiveStore(string dataDir, SseBroker broker)
+    public ArchiveStore(string dataDir, SseBroker broker, CotBroadcaster? cot = null)
     {
         DataDir = Path.GetFullPath(dataDir);
         AudioDir = Path.Combine(DataDir, "audio");
         Directory.CreateDirectory(DataDir);
         Directory.CreateDirectory(AudioDir);
         _broker = broker;
+        _cot = cot;
         _db = new SqliteDb(Path.Combine(DataDir, "airwave_log.db"));
         InitSchema();
     }
@@ -220,6 +222,7 @@ internal sealed class ArchiveStore : IDisposable
         var nowUtc = Analyzer.FormatUtc();
         var resp = new SyncBatchResponse { ServerTimeUtc = nowUtc };
         var missingSet = new HashSet<string>(StringComparer.Ordinal);
+        var pendingCot = new List<string>();
 
         _db.WithLock(db =>
         {
@@ -303,6 +306,8 @@ internal sealed class ArchiveStore : IDisposable
                        .BindText(31, tx.Notes).BindText(32, nowUtc).BindText(33, nowUtc);
                     ins.StepDone();
                     resp.Accepted++;
+                    if (CotEventFormatter.FormatTransmission(tx, urgency) is { } cotTx)
+                        pendingCot.Add(cotTx);
                     if (tx.HasRawAudio || tx.HasDenoisedAudio) missingSet.Add(tx.ClientUuid);
                 }
 
@@ -323,7 +328,16 @@ internal sealed class ArchiveStore : IDisposable
                        .BindDoubleNullable(10, tp.AltM).BindDoubleNullable(11, tp.HeadingDeg).BindDoubleNullable(12, tp.SpeedMps)
                        .BindText(13, metaJson);
                     ins.StepDone();
-                    if (db.Changes() > 0) resp.TelemetryAccepted++; else resp.TelemetryDuplicates++;
+                    if (db.Changes() > 0)
+                    {
+                        resp.TelemetryAccepted++;
+                        if (CotEventFormatter.FormatTelemetry(tp) is { } cotTel)
+                            pendingCot.Add(cotTel);
+                    }
+                    else
+                    {
+                        resp.TelemetryDuplicates++;
+                    }
                 }
 
                 foreach (var pt in req.TrackPoints)
@@ -366,6 +380,7 @@ internal sealed class ArchiveStore : IDisposable
         });
 
         resp.MissingAudioUuids = missingSet.OrderBy(s => s, StringComparer.Ordinal).ToList();
+        if (pendingCot.Count > 0) _cot?.BroadcastMany(pendingCot);
         if (resp.Accepted > 0 || resp.TelemetryAccepted > 0 || resp.TrackPointsAccepted > 0 || resp.RfiMasksAccepted > 0)
         {
             var evt = new SseSyncBatchEvent

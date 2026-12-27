@@ -32,9 +32,34 @@ if (!File.Exists(presetsPath))
 }
 
 var broker = new SseBroker();
-using var store = new ArchiveStore(dataDir, broker);
+var cotBroadcaster = new CotBroadcaster();
+var cotTcpPort = int.TryParse(Environment.GetEnvironmentVariable("AIRWAVE_COT_TCP_PORT"), out var cp) ? cp : 0;
+using var store = new ArchiveStore(dataDir, broker, cotBroadcaster);
 if (seedDemo) DemoSeed.SeedIfEmpty(store);
 using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
+
+static IReadOnlyList<string> BuildCotSnapshot(ArchiveStore s, string? tripId, int limit, int staleSeconds)
+{
+    var events = new List<string>();
+    var txs = s.ListTransmissions(null, null, null, null, null, null, null, null, null, null, tripId, null, limit, 0).Items;
+    foreach (var tx in txs)
+    {
+        if (CotEventFormatter.FormatTransmission(tx, staleSeconds) is { } xml)
+            events.Add(xml);
+    }
+    var tels = s.ListTelemetry(tripId, null, null, null, limit).Items;
+    foreach (var tp in tels)
+    {
+        if (CotEventFormatter.FormatTelemetry(tp, Math.Min(staleSeconds, 180)) is { } xml)
+            events.Add(xml);
+    }
+    return events;
+}
+
+await using var cotServer = cotTcpPort > 0
+    ? new CotTcpServer(cotTcpPort, cotBroadcaster, () => BuildCotSnapshot(store, null, 50, 300))
+    : null;
+cotServer?.Start();
 
 var app = builder.Build();
 
@@ -420,6 +445,15 @@ app.MapGet("/api/v1/export/csv", (HttpRequest req) =>
     foreach (var it in rows)
         sb.AppendLine($"{it.Id},{Esc(it.StartedUtc)},{it.FreqHz},{Esc(it.Modulation)},{Esc(it.ChannelLabel)},{Esc(it.Band)},{Esc(it.Mode)},{it.RssiDb},{it.SnrDb},{it.Lat},{it.Lon},{Esc(it.Urgency)},{Esc(it.Transcript)}");
     return Results.Text(sb.ToString(), "text/csv");
+});
+
+app.MapGet("/api/v1/export/cot", (HttpRequest req) =>
+{
+    var q = req.Query;
+    var limit = int.TryParse(q["limit"], out var l) ? Math.Clamp(l, 1, 1000) : 200;
+    var staleSeconds = int.TryParse(q["stale_seconds"], out var st) ? Math.Clamp(st, 30, 86400) : 300;
+    var events = BuildCotSnapshot(store, QS(q, "trip_id"), limit, staleSeconds);
+    return Results.Text(CotEventFormatter.FormatEventsDocument(events), "application/xml; charset=utf-8");
 });
 
 app.MapGet("/api/v1/events", async (HttpContext ctx) =>
