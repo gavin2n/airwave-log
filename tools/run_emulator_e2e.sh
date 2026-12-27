@@ -32,28 +32,49 @@ fi
 
 echo "[1/4] Starting isolated FastAPI server on 0.0.0.0:8765..."
 AIRWAVE_DATA_DIR="$TMP_DATA" AIRWAVE_SEED_DEMO=0 PYTHONPATH="$REPO_ROOT/server" \
-  python3 -m uvicorn airwave_server.main:app --host 0.0.0.0 --port 8765 --log-level warning &
+  python3 -m uvicorn airwave_server.main:app --host 0.0.0.0 --port 8765 --log-level warning >/tmp/airwave_server.log 2>&1 &
 SERVER_PID=$!
 
 echo "[2/4] Starting Virtual Dual RTL2832U on 0.0.0.0:1234/1235..."
-python3 "$REPO_ROOT/tools/virtual_rtltcp.py" --host 0.0.0.0 --port1 1234 --port2 1235 --close-call-always &
+python3 "$REPO_ROOT/tools/virtual_rtltcp.py" --host 0.0.0.0 --port1 1234 --port2 1235 --close-call-always >/tmp/virtual_rtl.log 2>&1 &
 RTL_PID=$!
 
-for _ in $(seq 1 30); do
+SERVER_READY=0
+for _ in $(seq 1 40); do
   if curl -sf http://127.0.0.1:8765/api/v1/health >/dev/null 2>&1; then
+    SERVER_READY=1
     break
   fi
   sleep 0.5
 done
+if [[ "$SERVER_READY" -ne 1 ]]; then
+  echo "ERROR: FastAPI server failed to start on :8765" >&2
+  cat /tmp/airwave_server.log >&2 || true
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    echo "::error::FastAPI server failed to start on :8765"
+  fi
+  exit 1
+fi
 
 echo "[3/4] Running Gradle :app:connectedDebugAndroidTest..."
-(
+if ! (
   cd "$REPO_ROOT/android"
-  gradle :app:connectedDebugAndroidTest --no-daemon \
+  gradle :app:connectedDebugAndroidTest --no-daemon --stacktrace \
     -Pandroid.testInstrumentationRunnerArguments.airwave_live_e2e=true
-)
+) 2>&1 | tee /tmp/android_e2e.log; then
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    grep -E '^(e: |ERROR:|FAILURE:|> Task .* FAILED|Caused by:|CMake Error|INSTRUMENTATION_FAILED|FAILURES|java\.lang\.|org\.junit\.)' /tmp/android_e2e.log | head -n 40 | while IFS= read -r line; do
+      echo "::error::$line"
+    done
+    # Also surface any XML test failure messages
+    find "$REPO_ROOT/android/app/build/outputs/androidTest-results" -name '*.xml' 2>/dev/null | xargs -r grep -h -E 'message=|failure' | head -n 20 | while IFS= read -r line; do
+      echo "::error::xml: $line"
+    done
+  fi
+  exit 1
+fi
 
 echo "[4/4] Verifying synced transmission on host server..."
 STATUS_JSON="$(curl -sf http://127.0.0.1:8765/api/v1/sync/status)"
 echo "Server status: $STATUS_JSON"
-python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["counts"]["transmissions"] >= 1, d; print("PASS: Android Emulator synced", d["counts"]["transmissions"], "transmission(s)")' "$STATUS_JSON"
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["counts"]["transmissions"] >= 1, d; assert d["counts"]["devices"] >= 1, d; print("PASS: Android Emulator synced", d["counts"]["transmissions"], "transmission(s)")' "$STATUS_JSON"
