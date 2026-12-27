@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "airwavelog/demodulator.hpp"
+#include "airwavelog/dsp_backend.hpp"
 #include "airwavelog/fft_engine.hpp"
 #include "airwavelog/geofence.hpp"
 #include "airwavelog/iq_source.hpp"
@@ -546,6 +547,35 @@ void test_file_iq_source_looping() {
     CHECK(std::fabs(block.samples[6].real() - 0.1f) < 1e-5f, "Sample 6 should wrap to 0");
 }
 
+void test_dsp_backend_abstractions() {
+    const auto backends = available_dsp_backends();
+    CHECK(!backends.empty(), "At least one DSP backend must be available");
+    bool has_builtin = false;
+    for (const auto& b : backends) {
+        if (b == "builtin") has_builtin = true;
+    }
+    CHECK(has_builtin, "Built-in fallback DSP backend must always be listed");
+
+    // Fallback cleanly when requesting an unavailable backend name.
+    auto fft = make_fft_backend(1024, "nonexistent-backend");
+    CHECK(fft && fft->backend_name() == "builtin" && fft->fft_size() == 1024,
+          "FFT factory should fall back cleanly to builtin");
+    std::vector<std::complex<float>> iq(1024, {0.2f, 0.0f});
+    const auto frame = fft->compute_spectrum(iq, 156800000, 2048000);
+    CHECK(frame.power_dbfs.size() == 1024, "FFT backend output size mismatch");
+
+    auto demod = make_demod_backend(156800000, Modulation::NFM, 12500, 16000, "auto");
+    CHECK(demod && demod->target_freq_hz() == 156800000 && demod->modulation() == Modulation::NFM,
+          "Demod backend factory metadata mismatch");
+    const auto pcm = demod->process(iq, 156800000, 2048000);
+    CHECK(!pcm.empty(), "Demod backend should produce audio samples");
+
+    auto adsb = make_adsb_backend("auto");
+    CHECK(adsb && adsb->backend_name() == "builtin", "ADS-B backend factory mismatch");
+    const auto msgs = adsb->decode_iq_stream(iq);
+    CHECK(msgs.empty(), "DC signal should not produce false ADS-B frames");
+}
+
 }  // namespace
 
 int main() {
@@ -567,9 +597,10 @@ int main() {
     test_ctcss_goertzel_detector();
     test_tpms_ook_burst_detector();
     test_file_iq_source_looping();
+    test_dsp_backend_abstractions();
 
     if (g_failures == 0) {
-        std::cout << "All 18 airwave_dsp_core tests passed.\n";
+        std::cout << "All 19 airwave_dsp_core tests passed.\n";
         return EXIT_SUCCESS;
     }
     std::cerr << g_failures << " test(s) failed.\n";

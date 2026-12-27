@@ -155,60 +155,27 @@ def sanitize_fts_query(raw_query: str) -> str:
 
 
 class TranscriptionWorker:
-    """Pluggable heavy server-side re-transcription interface.
+    """Facade delegating server-side re-transcription to the active TranscriberPort adapter.
 
-    By default returns None (keeps device_whisper transcript). When
-    AIRWAVE_WHISPER_URL is set, deployments can hook up a local faster-whisper
-    sidecar or CLI tool.
+    Supports AIRWAVE_WHISPER_URL (HTTP sidecar), AIRWAVE_WHISPER_MODEL (local faster-whisper
+    when installed), and AIRWAVE_STT_BACKEND=(auto|http_whisper|faster_whisper|none).
     """
 
-    def __init__(self) -> None:
-        self.whisper_url = os.environ.get("AIRWAVE_WHISPER_URL", "").strip()
+    def __init__(self, backend: str | None = None) -> None:
+        from airwave_server.adapters import get_transcriber
+
+        self._adapter = get_transcriber(preferred=backend)
+
+    @property
+    def backend_name(self) -> str:
+        return self._adapter.backend_name
 
     @property
     def enabled(self) -> bool:
-        return bool(self.whisper_url)
+        return self._adapter.enabled
 
     def retranscribe(self, audio_path: Path, language: str = "en") -> dict[str, Any] | None:
-        """POST audio to an OpenAI / faster-whisper-server compatible endpoint."""
-        if not self.whisper_url or not audio_path.is_file():
+        result = self._adapter.retranscribe(audio_path, language=language)
+        if result is None:
             return None
-
-        import json
-        import urllib.request
-        import uuid
-
-        boundary = f"----AirwaveWhisper{uuid.uuid4().hex}"
-        audio_bytes = audio_path.read_bytes()
-        parts: list[bytes] = []
-
-        def add_field(name: str, value: str) -> None:
-            parts.append(
-                f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
-                f"{value}\r\n".encode("utf-8")
-            )
-
-        add_field("language", language or "en")
-        parts.append(
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="{audio_path.name}"\r\n'
-            f"Content-Type: application/octet-stream\r\n\r\n".encode("utf-8")
-            + audio_bytes
-            + b"\r\n"
-        )
-        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
-        body = b"".join(parts)
-
-        req = urllib.request.Request(
-            self.whisper_url,
-            data=body,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        text = str(payload.get("text") or "").strip()
-        if not text:
-            return None
-        return {"text": text, "language": str(payload.get("language") or language or "en")}
+        return {"text": result.text, "language": result.language, "backend": result.backend}

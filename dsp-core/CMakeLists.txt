@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(BUILD_TESTING "Build airwave_dsp_core unit tests" ON)
+option(AIRWAVE_USE_LIQUID_DSP "Enable optional liquid-dsp (MIT) backend shim when installed" ON)
 
 add_library(airwave_dsp_core STATIC
     src/iq_source.cpp
@@ -15,7 +16,23 @@ add_library(airwave_dsp_core STATIC
     src/telemetry_decoders.cpp
     src/pipeline.cpp
     src/geofence.cpp
+    src/dsp_backend.cpp
 )
+
+if(AIRWAVE_USE_LIQUID_DSP)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(LIQUID QUIET liquid)
+    endif()
+    if(LIQUID_FOUND)
+        message(STATUS "Airwave DSP: enabling liquid-dsp backend shim (${LIQUID_VERSION})")
+        target_compile_definitions(airwave_dsp_core PRIVATE AIRWAVE_HAS_LIQUID_DSP=1)
+        target_include_directories(airwave_dsp_core PRIVATE ${LIQUID_INCLUDE_DIRS})
+        target_link_libraries(airwave_dsp_core PUBLIC ${LIQUID_LIBRARIES})
+    else()
+        message(STATUS "Airwave DSP: liquid-dsp not found, using built-in adapters")
+    endif()
+endif()
 
 target_include_directories(airwave_dsp_core
     PUBLIC

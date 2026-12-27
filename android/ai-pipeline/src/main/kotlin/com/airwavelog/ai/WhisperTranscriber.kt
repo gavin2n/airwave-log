@@ -14,12 +14,16 @@ data class TranscriptResult(
 )
 
 /**
- * Offline whisper.cpp transcription adapter with UK/EU/North Africa band-specific prompt biasing
- * and thermal-guard model downgrading when tablet battery temperature climbs.
+ * Band-aware transcription facade with UK/EU/North Africa prompt biasing and thermal-guard
+ * model tier downgrading. Delegates inference to a pluggable [SpeechToTextEngine] adapter
+ * (e.g. whisper.cpp JNI or sherpa-onnx).
  */
 class WhisperTranscriber(
-    private var preferredTier: WhisperModelTier = WhisperModelTier.BASE_MULTILINGUAL
+    private var preferredTier: WhisperModelTier = WhisperModelTier.BASE_MULTILINGUAL,
+    private val engine: SpeechToTextEngine = NoOpSttEngine
 ) {
+    val activeBackend: String get() = engine.backendName
+
     fun buildInitialPrompt(band: String, customHint: String = ""): String {
         val base = when (band.uppercase()) {
             "AIRBAND", "HF_VOLMET" ->
@@ -44,7 +48,6 @@ class WhisperTranscriber(
             else -> preferredTier
         }
 
-    @Suppress("UNUSED_PARAMETER")
     suspend fun transcribe(
         pcm16k: FloatArray,
         band: String,
@@ -53,12 +56,6 @@ class WhisperTranscriber(
     ): TranscriptResult {
         val tier = selectTierForBatteryTemp(batteryTempC)
         val prompt = buildInitialPrompt(band, promptHint)
-        // Hook point for whisper.cpp JNI bridge once ggml model weights are deployed on device.
-        return TranscriptResult(
-            text = "",
-            confidence = 0f,
-            language = "en",
-            modelTier = tier
-        ).also { _ -> prompt.length }
+        return engine.transcribe(pcm16k, prompt, tier)
     }
 }

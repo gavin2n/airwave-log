@@ -9,15 +9,17 @@ data class GatedUtterance(
 )
 
 /**
- * Software gate combining RMS speech detection with 500 ms pre-roll lookback stitching.
- * In production builds, plug RNNoise JNI denoising and Silero VAD ONNX inference into
- * [denoiseFrame] and [isSpeechProbability].
+ * Software gate combining pluggable [VoiceActivityDetector] + [AudioDenoiser]
+ * with 500 ms pre-roll lookback stitching. Defaults to zero-dependency built-in
+ * shims; swap in RNNoise / Silero VAD / sherpa-onnx adapters via constructor injection.
  */
 class AudioGatePipeline(
     private val sampleRateHz: Int = 16_000,
     private val preRollMs: Int = 500,
     private val rmsThreshold: Float = 0.025f,
-    private val hangoverMs: Int = 650
+    private val hangoverMs: Int = 650,
+    private val denoiser: AudioDenoiser = PassthroughDenoiser,
+    private val vad: VoiceActivityDetector = RmsVadDetector(rmsThreshold)
 ) {
     private val preRollCapacity = (sampleRateHz * preRollMs) / 1000
     private val preRollRing = ArrayDeque<Float>(preRollCapacity)
@@ -26,15 +28,12 @@ class AudioGatePipeline(
     private var silentSamples = 0
     private val hangoverSamples = (sampleRateHz * hangoverMs) / 1000
 
-    fun denoiseFrame(frame: FloatArray): FloatArray = frame
+    val activeDenoiserBackend: String get() = denoiser.backendName
+    val activeVadBackend: String get() = vad.backendName
 
-    fun isSpeechProbability(frame: FloatArray): Float {
-        if (frame.isEmpty()) return 0f
-        var sumSq = 0.0
-        for (s in frame) sumSq += s * s
-        val rms = sqrt(sumSq / frame.size).toFloat()
-        return (rms / (rmsThreshold * 2f)).coerceIn(0f, 1f)
-    }
+    fun denoiseFrame(frame: FloatArray): FloatArray = denoiser.denoise(frame)
+
+    fun isSpeechProbability(frame: FloatArray): Float = vad.speechProbability(frame)
 
     fun processChunk(rawFrame: FloatArray): GatedUtterance? {
         val clean = denoiseFrame(rawFrame)

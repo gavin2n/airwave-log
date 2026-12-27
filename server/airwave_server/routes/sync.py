@@ -123,6 +123,8 @@ def sync_status(device_id: str | None = Query(default=None), _: None = Depends(r
             row = conn.execute("SELECT * FROM devices WHERE id = ?", (device_id,)).fetchone()
             device_row = dict(row) if row else None
 
+    from airwave_server.adapters import adapter_capabilities
+
     return {
         "status": "ok",
         "server_time_utc": format_utc(),
@@ -131,6 +133,7 @@ def sync_status(device_id: str | None = Query(default=None), _: None = Depends(r
             "fts5": True,
             "retranscribe": _worker.enabled,
             "audio_variants": ["raw", "denoised"],
+            "adapters": adapter_capabilities(),
         },
         "counts": counts,
         "device": device_row,
