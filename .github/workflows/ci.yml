@@ -118,4 +118,16 @@ jobs:
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: bash tools/run_emulator_e2e.sh
+      - name: Upload Android Emulator test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-e2e-test-reports
+          if-no-files-found: ignore
+          path: |
+            android/app/build/reports/androidTests/connected/
+            android/app/build/outputs/androidTest-results/
+            /tmp/android_e2e.log
+            /tmp/airwave_server.log
+            /tmp/virtual_rtl.log
 

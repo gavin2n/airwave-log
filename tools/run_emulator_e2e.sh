@@ -63,13 +63,35 @@ if ! (
     -Pandroid.testInstrumentationRunnerArguments.airwave_live_e2e=true
 ) 2>&1 | tee /tmp/android_e2e.log; then
   if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
-    grep -E '^(e: |ERROR:|FAILURE:|> Task .* FAILED|Caused by:|CMake Error|INSTRUMENTATION_FAILED|FAILURES|java\.lang\.|org\.junit\.)' /tmp/android_e2e.log | head -n 40 | while IFS= read -r line; do
+    grep -E '^(e: |ERROR:|FAILURE:|> Task .* FAILED|Caused by:|CMake Error|INSTRUMENTATION_FAILED|FAILURES|java\.lang\.|org\.junit\.)' /tmp/android_e2e.log | head -n 25 | while IFS= read -r line; do
       echo "::error::$line"
-    done
-    # Also surface any XML test failure messages
-    find "$REPO_ROOT/android/app/build/outputs/androidTest-results" -name '*.xml' 2>/dev/null | xargs -r grep -h -E 'message=|failure' | head -n 20 | while IFS= read -r line; do
-      echo "::error::xml: $line"
-    done
+    done || true
+    python3 - "$REPO_ROOT/android/app/build/outputs/androidTest-results" <<'PY' || true
+import sys, xml.etree.ElementTree as ET
+from pathlib import Path
+root = Path(sys.argv[1])
+for xml_path in sorted(root.rglob("*.xml")):
+    try:
+        tree = ET.parse(xml_path)
+    except Exception:
+        continue
+    for tc in tree.findall(".//testcase"):
+        fail = tc.find("failure")
+        if fail is None:
+            fail = tc.find("error")
+        if fail is not None:
+            name = f"{tc.attrib.get('classname', '')}.{tc.attrib.get('name', '')}"
+            msg = (fail.attrib.get("message") or fail.text or "").replace("\r", " ").replace("\n", " | ")[:450]
+            print(f"::error::FAIL {name}: {msg}")
+PY
+    if [[ -f /tmp/airwave_server.log ]]; then
+      echo "--- server log ---"
+      tail -n 30 /tmp/airwave_server.log || true
+    fi
+    if [[ -f /tmp/virtual_rtl.log ]]; then
+      echo "--- virtual_rtl log ---"
+      tail -n 30 /tmp/virtual_rtl.log || true
+    fi
   fi
   exit 1
 fi
