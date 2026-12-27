@@ -313,6 +313,16 @@ def sync_batch(payload: SyncBatchRequest, _: None = Depends(require_sync_auth)) 
                 track_accepted += 1
 
         for mask in payload.rfi_masks:
+            existing_mask = conn.execute(
+                """
+                SELECT 1 FROM rfi_masks
+                WHERE device_id = ? AND vehicle_name = ? AND calibrated_utc = ?
+                LIMIT 1
+                """,
+                (payload.device.id, mask.vehicle_name, mask.calibrated_utc),
+            ).fetchone()
+            if existing_mask:
+                continue
             conn.execute(
                 """
                 INSERT INTO rfi_masks (device_id, vehicle_name, calibrated_utc, bins_json)

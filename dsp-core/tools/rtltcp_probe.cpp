@@ -1,6 +1,8 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -19,6 +21,37 @@ std::string get_arg(int argc, char** argv, const std::string& flag, const std::s
         if (std::string(argv[i]) == flag) return argv[i + 1];
     }
     return def;
+}
+
+void write_wav_pcm16(const std::string& path, const std::vector<float>& pcm, uint32_t sr) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return;
+    const uint32_t data_bytes = static_cast<uint32_t>(pcm.size() * 2);
+    const uint32_t riff_size = 36 + data_bytes;
+    const uint16_t audio_fmt = 1;
+    const uint16_t channels = 1;
+    const uint32_t byte_rate = sr * 2;
+    const uint16_t block_align = 2;
+    const uint16_t bits_per_sample = 16;
+    const uint32_t fmt_size = 16;
+
+    out.write("RIFF", 4);
+    out.write(reinterpret_cast<const char*>(&riff_size), 4);
+    out.write("WAVEfmt ", 8);
+    out.write(reinterpret_cast<const char*>(&fmt_size), 4);
+    out.write(reinterpret_cast<const char*>(&audio_fmt), 2);
+    out.write(reinterpret_cast<const char*>(&channels), 2);
+    out.write(reinterpret_cast<const char*>(&sr), 4);
+    out.write(reinterpret_cast<const char*>(&byte_rate), 4);
+    out.write(reinterpret_cast<const char*>(&block_align), 2);
+    out.write(reinterpret_cast<const char*>(&bits_per_sample), 2);
+    out.write("data", 4);
+    out.write(reinterpret_cast<const char*>(&data_bytes), 4);
+    for (float s : pcm) {
+        const float c = std::clamp(s, -1.0f, 1.0f);
+        const int16_t v = static_cast<int16_t>(std::lround(c * 32767.0f));
+        out.write(reinterpret_cast<const char*>(&v), 2);
+    }
 }
 
 double tone_energy(const std::vector<float>& audio, double sr, double freq_hz) {
@@ -43,6 +76,7 @@ int main(int argc, char** argv) {
     const uint64_t target_hz = std::stoull(get_arg(argc, argv, "--target", std::to_string(freq_hz)));
     const std::string mode = get_arg(argc, argv, "--mode", "spectrum");
     const std::string cal_port_str = get_arg(argc, argv, "--cal-port", "");
+    const std::string wav_out = get_arg(argc, argv, "--wav-out", "");
 
     RtlTcpSource src(host, port);
     if (!src.open()) {
@@ -86,6 +120,9 @@ int main(int argc, char** argv) {
         auto audio = vfo.process(block.samples, freq_hz, rate_hz);
         BandpassFilter300_3000 bp(16000.0f);
         bp.process_buffer(audio);
+        if (!wav_out.empty()) {
+            write_wav_pcm16(wav_out, audio, 16000);
+        }
         const double e_900 = tone_energy(audio, 16000.0, 900.0);
         const double e_2500 = tone_energy(audio, 16000.0, 2500.0);
         std::cout << "NFM samples=" << audio.size() << " e900=" << e_900 << " e2500=" << e_2500 << "\n";

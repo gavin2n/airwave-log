@@ -109,7 +109,7 @@ python3 tools/virtual_rtltcp.py --host 0.0.0.0 --port1 1234 --port2 1235
 4. In **Overland & Sync**, leave Server URL at `http://10.0.2.2:8765` → tap **Test** → **Log Sample Tx** → **Sync Now** and watch it appear live in `http://localhost:8765` via SSE.
 5. **Android Auto DHU:** Install *Android Auto Desktop Head Unit Emulator* in Android Studio SDK Tools, run `adb forward tcp:5277 tcp:5277`, start DHU, and test Airwave Log's Media3 profiles and steering-wheel controls.
 
-### 4. Run All Automated Tests
+### 4. Run All Automated & End-to-End Tests
 ```bash
 # C++20 DSP Core + ADS-B/APRS/AIS + VoicePipeline + Geofence/CTCSS/TPMS + rtl_tcp loopback (18 tests)
 cmake -S dsp-core -B dsp-core/build -DBUILD_TESTING=ON
@@ -121,6 +121,12 @@ python3 -m unittest tools/test_virtual_rtltcp.py -v
 
 # Self-Hosted Server, Sync API, Stats, Delete, Simulator & Bearer Auth (7 tests)
 PYTHONPATH=server python3 -m unittest discover -s server/tests -v
+
+# Layer 1 Full-Stack E2E (Virtual Dual RTL2832U -> C++20 Probe WAV/ADS-B/CloseCall -> FastAPI/SSE -> Playwright Chromium)
+python3 tools/e2e_stack_test.py -v
+
+# Layer 2 Android Emulator Instrumented E2E (with a running AVD in `adb devices`)
+./tools/run_emulator_e2e.sh
 ```
 
 ### Documentation & Emulator Routes

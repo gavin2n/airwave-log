@@ -64,3 +64,90 @@ jobs:
         with:
           name: airwave-log-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Configure and build C++20 DSP core & probe
+        run: |
+          cmake -S dsp-core -B dsp-core/build -DBUILD_TESTING=ON
+          cmake --build dsp-core/build -j$(nproc)
+      - name: Install server & Playwright dependencies
+        run: |
+          pip install -r server/requirements.txt playwright
+          python -m playwright install --with-deps chromium
+      - name: Run Layer 1 full-stack E2E test (DSP + Virtual RTL2832U + Server + Chromium)
+        run: python -u tools/e2e_stack_test.py --require-browser -v
+
+  android-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install server dependencies
+        run: pip install -r server/requirements.txt
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Android SDK components
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Enable KVM permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+      - name: Run Android Emulator E2E against Virtual Dual RTL2832U & Server
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            set -euo pipefail
+            TMP_DATA="$(mktemp -d)"
+            AIRWAVE_DATA_DIR="$TMP_DATA" AIRWAVE_SEED_DEMO=0 PYTHONPATH=server \
+              python3 -m uvicorn airwave_server.main:app --host 0.0.0.0 --port 8765 --log-level warning > /tmp/airwave_server.log 2>&1 &
+            SERVER_PID=$!
+            python3 tools/virtual_rtltcp.py --host 0.0.0.0 --port1 1234 --port2 1235 --close-call-always > /tmp/virtual_rtl.log 2>&1 &
+            RTL_PID=$!
+            cleanup() {
+              kill "$SERVER_PID" "$RTL_PID" 2>/dev/null || true
+              rm -rf "$TMP_DATA"
+            }
+            trap cleanup EXIT
+
+            for _ in $(seq 1 40); do
+              if curl -sf http://127.0.0.1:8765/api/v1/health >/dev/null 2>&1; then
+                break
+              fi
+              sleep 0.5
+            done
+
+            cd android
+            if ! gradle :app:connectedDebugAndroidTest --no-daemon --stacktrace \
+              -Pandroid.testInstrumentationRunnerArguments.airwave_live_e2e=true 2>&1 | tee /tmp/android_e2e.log; then
+              grep -E '^(e: |ERROR:|FAILURE:|> Task .* FAILED|Caused by:|CMake Error|INSTRUMENTATION_FAILED|FAILURES)' /tmp/android_e2e.log | head -n 40 | while IFS= read -r line; do
+                echo "::error::$line"
+              done
+              exit 1
+            fi
+
+            STATUS_JSON="$(curl -sf http://127.0.0.1:8765/api/v1/sync/status)"
+            echo "Host server sync status after AVD E2E: $STATUS_JSON"
+            python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["counts"]["transmissions"] >= 1, d; assert d["counts"]["devices"] >= 1, d' "$STATUS_JSON"
+
