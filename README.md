@@ -125,6 +125,16 @@ PYTHONPATH=server python3 -m unittest discover -s server/tests -v
 # Layer 1 Full-Stack E2E (Virtual Dual RTL2832U -> C++20 Probe WAV/ADS-B/CloseCall -> FastAPI/SSE -> Playwright Chromium)
 python3 tools/e2e_stack_test.py -v
 
+# Layer 1 Full-Stack E2E against .NET 10 / Native AOT server backend
+dotnet build server-dotnet/AirwaveLog.Server.csproj -c Release
+python3 tools/e2e_stack_test.py --server-backend dotnet --require-browser -v
+# Native AOT single-binary publish (requires clang + zlib1g-dev + libsqlite3-dev):
+# dotnet publish server-dotnet/AirwaveLog.Server.csproj -c Release -r linux-x64 -p:PublishAot=true -o out-aot
+
+# Rust memory-safe RF packet decoders (ADS-B DF17, AX.25/APRS, Marine AIS) linked into C++20 dsp-core
+cargo test --manifest-path rf-decoders-rs/Cargo.toml
+cargo build --release --manifest-path rf-decoders-rs/Cargo.toml
+
 # Layer 2 Android Emulator Instrumented E2E (with a running AVD in `adb devices`)
 ./tools/run_emulator_e2e.sh
 ```

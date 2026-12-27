@@ -7,6 +7,10 @@
 #include <liquid/liquid.h>
 #endif
 
+#ifdef AIRWAVE_HAS_RUST_RF
+#include "airwave_rf_rs.h"
+#endif
+
 namespace airwavelog {
 
 // ---- Builtin Adapters ----
@@ -156,12 +160,59 @@ private:
 
 #endif  // AIRWAVE_HAS_LIQUID_DSP
 
+#ifdef AIRWAVE_HAS_RUST_RF
+
+namespace {
+
+class RustAdsbAdapter final : public IAdsbDecoderBackend {
+public:
+    std::string_view backend_name() const override { return "rust-rf"; }
+
+    std::vector<AdsbMessage> decode_iq_stream(
+        const std::vector<std::complex<float>>& iq_2msps,
+        double ref_lat,
+        double ref_lon) override {
+        if (iq_2msps.empty()) return {};
+        std::vector<float> interleaved(iq_2msps.size() * 2);
+        for (std::size_t i = 0; i < iq_2msps.size(); ++i) {
+            interleaved[i * 2] = iq_2msps[i].real();
+            interleaved[i * 2 + 1] = iq_2msps[i].imag();
+        }
+        constexpr std::size_t kMaxMsgs = 64;
+        std::vector<AirwaveRsAdsbMsg> raw(kMaxMsgs);
+        const std::size_t count = airwave_rs_decode_adsb_iq(
+            interleaved.data(), iq_2msps.size(), ref_lat, ref_lon, raw.data(), kMaxMsgs);
+        std::vector<AdsbMessage> out;
+        out.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            AdsbMessage m;
+            m.icao = raw[i].icao;
+            m.type_code = raw[i].type_code;
+            m.callsign = raw[i].callsign;
+            if (raw[i].has_altitude) m.altitude_ft = raw[i].altitude_ft;
+            if (raw[i].has_position) {
+                m.lat = raw[i].lat;
+                m.lon = raw[i].lon;
+            }
+            out.push_back(std::move(m));
+        }
+        return out;
+    }
+};
+
+}  // namespace
+
+#endif  // AIRWAVE_HAS_RUST_RF
+
 // ---- Factory Functions ----
 
 std::vector<std::string> available_dsp_backends() {
     std::vector<std::string> backends;
 #ifdef AIRWAVE_HAS_LIQUID_DSP
     backends.emplace_back("liquid-dsp");
+#endif
+#ifdef AIRWAVE_HAS_RUST_RF
+    backends.emplace_back("rust-rf");
 #endif
     backends.emplace_back("builtin");
     return backends;
@@ -191,7 +242,13 @@ std::unique_ptr<IDemodBackend> make_demod_backend(uint64_t target_freq_hz,
 }
 
 std::unique_ptr<IAdsbDecoderBackend> make_adsb_backend(std::string_view preferred) {
+#ifdef AIRWAVE_HAS_RUST_RF
+    if (preferred == "auto" || preferred == "rust-rf") {
+        return std::make_unique<RustAdsbAdapter>();
+    }
+#else
     (void)preferred;
+#endif
     return std::make_unique<BuiltinAdsbAdapter>();
 }
 

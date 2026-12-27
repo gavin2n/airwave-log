@@ -131,3 +131,57 @@ jobs:
             /tmp/airwave_server.log
             /tmp/virtual_rtl.log
 
+  rust-rf:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Rust RF packet decoder tests & build release library
+        run: |
+          cargo test --manifest-path rf-decoders-rs/Cargo.toml
+          cargo build --release --manifest-path rf-decoders-rs/Cargo.toml
+      - name: Verify C++20 dsp-core links and runs Rust ADS-B shim
+        run: |
+          cmake -S dsp-core -B dsp-core/build -DBUILD_TESTING=ON -DAIRWAVE_USE_RUST_RF=ON
+          cmake --build dsp-core/build -j$(nproc)
+          ldd dsp-core/build/airwave_dsp_tests | grep libairwave_rf_decoders.so
+          ctest --test-dir dsp-core/build --output-on-failure
+
+  dotnet-aot-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Native AOT linker dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang zlib1g-dev libsqlite3-dev
+      - name: Publish .NET 10 Native AOT single binary
+        run: |
+          dotnet publish server-dotnet/AirwaveLog.Server.csproj \
+            -c Release -r linux-x64 -p:PublishAot=true -o out-aot
+          ls -lh out-aot/airwave-server-dotnet
+          file out-aot/airwave-server-dotnet
+      - name: Build C++20 DSP probe
+        run: |
+          cmake -S dsp-core -B dsp-core/build -DBUILD_TESTING=ON
+          cmake --build dsp-core/build -j$(nproc)
+      - name: Install Playwright Chromium
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Run Layer 1 full-stack E2E directly against Native AOT binary
+        run: |
+          python -u tools/e2e_stack_test.py \
+            --server-backend dotnet \
+            --server-bin "$PWD/out-aot/airwave-server-dotnet" \
+            --require-browser -v
+      - name: Upload Native AOT server binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: airwave-server-dotnet-linux-x64-aot
+          path: out-aot/airwave-server-dotnet
+
+

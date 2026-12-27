@@ -570,10 +570,31 @@ void test_dsp_backend_abstractions() {
     const auto pcm = demod->process(iq, 156800000, 2048000);
     CHECK(!pcm.empty(), "Demod backend should produce audio samples");
 
+    auto adsb_builtin = make_adsb_backend("builtin");
+    CHECK(adsb_builtin && adsb_builtin->backend_name() == "builtin",
+          "Explicit builtin ADS-B backend mismatch");
+
     auto adsb = make_adsb_backend("auto");
-    CHECK(adsb && adsb->backend_name() == "builtin", "ADS-B backend factory mismatch");
+    CHECK(adsb && (adsb->backend_name() == "rust-rf" || adsb->backend_name() == "builtin"),
+          "ADS-B backend factory mismatch");
     const auto msgs = adsb->decode_iq_stream(iq);
     CHECK(msgs.empty(), "DC signal should not produce false ADS-B frames");
+
+    // Feed real KLM1023 Mode-S DF17 frame through active IAdsbDecoderBackend (rust-rf when linked).
+    const std::array<uint8_t, 14> klm = {
+        0x8D, 0x48, 0x40, 0xD6, 0x20, 0x2C, 0xC3, 0x71, 0xC3, 0x2C, 0xE0, 0x57, 0x60, 0x98};
+    std::vector<std::complex<float>> adsb_iq(1024, {0.0f, 0.0f});
+    const std::size_t off = 100;
+    for (std::size_t p : {std::size_t{0}, std::size_t{2}, std::size_t{7}, std::size_t{9}}) {
+        adsb_iq[off + p] = {0.85f, 0.0f};
+    }
+    for (std::size_t b = 0; b < 112; ++b) {
+        const uint8_t bit = (klm[b / 8] >> (7 - (b % 8))) & 1;
+        adsb_iq[off + 16 + b * 2 + (bit ? 0 : 1)] = {0.85f, 0.0f};
+    }
+    const auto decoded = adsb->decode_iq_stream(adsb_iq);
+    CHECK(decoded.size() == 1 && decoded[0].icao == 0x4840D6 && decoded[0].callsign == "KLM1023",
+          "Active ADS-B backend failed to decode KLM1023");
 }
 
 }  // namespace

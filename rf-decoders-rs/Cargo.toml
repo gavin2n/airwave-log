@@ -1,0 +1,15 @@
+[package]
+name = "airwave-rf-decoders"
+version = "0.1.0"
+edition = "2021"
+description = "Memory-safe Rust decoders for untrusted over-the-air RF frames (ADS-B DF17, AX.25/APRS, Marine AIS)"
+license = "MIT"
+
+[lib]
+name = "airwave_rf_decoders"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

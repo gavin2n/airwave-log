@@ -310,7 +310,13 @@ def _verify_playwright_ui(
         browser.close()
 
 
-def run_e2e(skip_browser: bool = False, require_browser: bool = False, verbose: bool = False) -> int:
+def run_e2e(
+    skip_browser: bool = False,
+    require_browser: bool = False,
+    verbose: bool = False,
+    server_backend: str = "python",
+    server_bin: str | None = None,
+) -> int:
     if not PROBE_BIN.is_file():
         raise FileNotFoundError(
             f"Missing compiled probe binary: {PROBE_BIN}\n"
@@ -333,18 +339,34 @@ def run_e2e(skip_browser: bool = False, require_browser: bool = False, verbose: 
         s_cal.start_background()
         s_live.start_background()
 
-        # 2. Start isolated FastAPI server
+        # 2. Start isolated backend server (Python FastAPI or .NET 10 / Native AOT)
         server_port = _free_port()
         base_url = f"http://127.0.0.1:{server_port}"
         env = os.environ.copy()
         env["PYTHONPATH"] = str(SERVER_DIR)
         env["AIRWAVE_DATA_DIR"] = str(data_dir)
+        env["AIRWAVE_WEB_DIR"] = str(SERVER_DIR / "web")
         env["AIRWAVE_SEED_DEMO"] = "0"
+        env["ASPNETCORE_URLS"] = f"http://127.0.0.1:{server_port}"
         env.pop("AIRWAVE_API_TOKEN", None)
         env.pop("AIRWAVE_WHISPER_URL", None)
 
+        if server_backend == "dotnet":
+            if server_bin:
+                server_cmd = [server_bin]
+            else:
+                dll = REPO_ROOT / "server-dotnet" / "bin" / "Release" / "net10.0" / "airwave-server-dotnet.dll"
+                if not dll.is_file():
+                    raise FileNotFoundError(f"Missing .NET server DLL: {dll}. Run: dotnet build server-dotnet/AirwaveLog.Server.csproj -c Release")
+                server_cmd = ["dotnet", str(dll)]
+        else:
+            server_cmd = [
+                sys.executable, "-m", "uvicorn", "airwave_server.main:app",
+                "--host", "127.0.0.1", "--port", str(server_port), "--log-level", "warning",
+            ]
+
         server_proc = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "airwave_server.main:app", "--host", "127.0.0.1", "--port", str(server_port), "--log-level", "warning"],
+            server_cmd,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -609,9 +631,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Airwave Log Full-Stack E2E Test")
     parser.add_argument("--no-browser", action="store_true", help="Skip headless Playwright Chromium UI checks")
     parser.add_argument("--require-browser", action="store_true", help="Fail if Playwright is not installed")
+    parser.add_argument("--server-backend", choices=("python", "dotnet"), default="python", help="Server implementation to test")
+    parser.add_argument("--server-bin", default=None, help="Optional path to Native AOT .NET binary")
     parser.add_argument("-v", "--verbose", action="store_true", help="Print step-by-step progress")
     args = parser.parse_args()
-    return run_e2e(skip_browser=args.no_browser, require_browser=args.require_browser, verbose=args.verbose)
+    return run_e2e(
+        skip_browser=args.no_browser,
+        require_browser=args.require_browser,
+        verbose=args.verbose,
+        server_backend=args.server_backend,
+        server_bin=args.server_bin,
+    )
 
 
 if __name__ == "__main__":

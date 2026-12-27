@@ -8,6 +8,10 @@ android/local.properties
 android/.idea/
 android/*.iml
 .cxx/
+/rf-decoders-rs/target/
+/server-dotnet/bin/
+/server-dotnet/obj/
+/out-aot/
 
 # Python
 __pycache__/
