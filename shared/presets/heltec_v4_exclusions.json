@@ -1,0 +1,38 @@
+{
+  "profile": "heltec_v4_meshtastic",
+  "hardware": {
+    "board": "Heltec WiFi LoRa 32 V4",
+    "mcu": "ESP32-S3",
+    "radio": "SX1262 + GC1109 PA",
+    "max_conducted_dbm": 28,
+    "notes": "Separate LoRa antenna from SDR dipole (opposite roof corners). Add Mix 31/43 ferrites to USB power lead."
+  },
+  "exclusion_bands": [
+    {
+      "id": "eu_uk_868_lora",
+      "label": "EU/UK 868/869 MHz LoRa (Meshtastic)",
+      "min_hz": 867800000,
+      "max_hz": 870200000,
+      "enabled_default": true,
+      "eirp_limit_dbm": 27,
+      "region": "UK/EU",
+      "notes": "Covers 869.4-869.65 MHz 500 mW ERP sub-band with margin. Set TX dBm + antenna dBi - cable loss <= 27 dBm."
+    },
+    {
+      "id": "us_au_915_lora",
+      "label": "US/AU 915 MHz LoRa (Optional)",
+      "min_hz": 902000000,
+      "max_hz": 928000000,
+      "enabled_default": false,
+      "eirp_limit_dbm": 30,
+      "region": "US/AU",
+      "notes": "Enable only if travelling outside UK/EU with a 915 MHz Heltec V4."
+    }
+  ],
+  "tx_blanking_ms": 1500,
+  "atak": {
+    "meshtastic_local_tak_server": "127.0.0.1:8089",
+    "airwave_udp_multicast": "239.2.3.1:6969",
+    "airwave_dotnet_tcp_env": "AIRWAVE_COT_TCP_PORT=8088"
+  }
+}

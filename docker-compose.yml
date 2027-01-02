@@ -1,0 +1,37 @@
+services:
+  airwave-server:
+    build:
+      context: .
+      dockerfile: server-dotnet/Dockerfile
+    container_name: airwave-log
+    restart: unless-stopped
+    ports:
+      # Bound to loopback by default; set AIRWAVE_BIND=0.0.0.0 alongside AIRWAVE_API_TOKEN for LAN/Tailscale access
+      - "${AIRWAVE_BIND:-127.0.0.1}:8765:8765"
+      # Optional ATAK CoT TCP feed:
+      # - "${AIRWAVE_BIND:-127.0.0.1}:8087:8087"
+    environment:
+      - AIRWAVE_DATA_DIR=/data
+      # Set a strong secret to require Bearer auth on sync and mutating endpoints
+      - AIRWAVE_API_TOKEN=${AIRWAVE_API_TOKEN:-}
+      # Set to 1 on first boot to explore UK Channel & Morocco Overland demo logs
+      - AIRWAVE_SEED_DEMO=${AIRWAVE_SEED_DEMO:-0}
+      # Optional ATAK CoT TCP broadcast server port
+      # - AIRWAVE_COT_TCP_PORT=8087
+      # Optional external faster-whisper HTTP endpoint for heavy server re-transcription
+      # - AIRWAVE_WHISPER_URL=http://whisper:8000/v1/audio/transcriptions
+    volumes:
+      - airwave_data:/data
+
+  # Optional home NAS / GPU re-transcription sidecar:
+  # whisper:
+  #   image: fedirz/faster-whisper-server:latest-cpu
+  #   restart: unless-stopped
+  #   environment:
+  #     - WHISPER__MODEL=Systran/faster-whisper-small
+  #   volumes:
+  #     - whisper_cache:/root/.cache/huggingface
+
+volumes:
+  airwave_data:
+  # whisper_cache:

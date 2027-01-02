@@ -1,0 +1,16 @@
+.git
+android
+dsp-core
+rf-decoders-rs
+docs
+tools
+server/data
+server-dotnet/data
+server-dotnet/bin
+server-dotnet/obj
+out-aot
+**/__pycache__
+*.db*
+.env*
+.venv
+venv

@@ -1,0 +1,229 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dsp-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and build C++20 DSP core
+        run: |
+          cmake -S dsp-core -B dsp-core/build -DBUILD_TESTING=ON
+          cmake --build dsp-core/build -j$(nproc)
+      - name: Run CTest
+        run: ctest --test-dir dsp-core/build --output-on-failure
+      - name: Run Virtual RTL2832U integration tests
+        run: python3 -m unittest tools/test_virtual_rtltcp.py -v
+
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install server dependencies
+        run: pip install -r server/requirements.txt
+      - name: Run server and bridge unit tests
+        env:
+          PYTHONPATH: server
+        run: |
+          python -m unittest discover -s server/tests -v
+          python -m unittest tools/test_meshtastic_bridge.py -v
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Android SDK components
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Cross-compile Rust RF decoders for Android (arm64-v8a + x86_64)
+        run: |
+          rustup target add aarch64-linux-android x86_64-linux-android
+          NDK_BIN="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android29-clang" \
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$NDK_BIN/llvm-ar" \
+            cargo build --release --manifest-path rf-decoders-rs/Cargo.toml --target aarch64-linux-android
+          CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$NDK_BIN/x86_64-linux-android29-clang" \
+          CARGO_TARGET_X86_64_LINUX_ANDROID_AR="$NDK_BIN/llvm-ar" \
+            cargo build --release --manifest-path rf-decoders-rs/Cargo.toml --target x86_64-linux-android
+      - name: Run Android JVM unit tests
+        working-directory: android
+        run: gradle :ai-pipeline:testDebugUnitTest :sync:testDebugUnitTest --no-daemon
+      - name: Assemble debug APK
+        working-directory: android
+        run: |
+          set -o pipefail
+          if ! gradle :app:assembleDebug --no-daemon --stacktrace 2>&1 | tee /tmp/gradle_build.log; then
+            grep -E '^(e: |ERROR:|FAILURE:|> Task .* FAILED|Caused by:|CMake Error)' /tmp/gradle_build.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: airwave-log-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Configure and build C++20 DSP core & probe
+        run: |
+          cmake -S dsp-core -B dsp-core/build -DBUILD_TESTING=ON
+          cmake --build dsp-core/build -j$(nproc)
+      - name: Install server & Playwright dependencies
+        run: |
+          pip install -r server/requirements.txt playwright
+          python -m playwright install --with-deps chromium
+      - name: Run Layer 1 full-stack E2E test (DSP + Virtual RTL2832U + Server + Chromium)
+        run: python -u tools/e2e_stack_test.py --require-browser -v
+
+  android-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install server dependencies
+        run: pip install -r server/requirements.txt
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Android SDK components
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Cross-compile Rust RF decoder for Android Emulator (x86_64)
+        run: |
+          rustup target add x86_64-linux-android
+          NDK_BIN="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$NDK_BIN/x86_64-linux-android29-clang" \
+          CARGO_TARGET_X86_64_LINUX_ANDROID_AR="$NDK_BIN/llvm-ar" \
+            cargo build --release --manifest-path rf-decoders-rs/Cargo.toml --target x86_64-linux-android
+      - name: Enable KVM permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+      - name: Run Android Emulator E2E against Virtual Dual RTL2832U & Server
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash tools/run_emulator_e2e.sh
+      - name: Upload Android Emulator test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-e2e-test-reports
+          if-no-files-found: ignore
+          path: |
+            android/app/build/reports/androidTests/connected/
+            android/app/build/outputs/androidTest-results/
+            /tmp/android_e2e.log
+            /tmp/airwave_server.log
+            /tmp/virtual_rtl.log
+
+  rust-rf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Rust RF packet decoder tests & build release library
+        run: |
+          cargo test --manifest-path rf-decoders-rs/Cargo.toml
+          cargo build --release --manifest-path rf-decoders-rs/Cargo.toml
+      - name: Verify C++20 dsp-core links and runs Rust ADS-B shim
+        run: |
+          cmake -S dsp-core -B dsp-core/build -DBUILD_TESTING=ON -DAIRWAVE_USE_RUST_RF=ON
+          cmake --build dsp-core/build -j$(nproc)
+          ldd dsp-core/build/airwave_dsp_tests | grep libairwave_rf_decoders.so
+          ctest --test-dir dsp-core/build --output-on-failure
+
+  dotnet-aot-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Native AOT linker dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang zlib1g-dev libsqlite3-dev
+      - name: Publish .NET 10 Native AOT single binary
+        run: |
+          dotnet publish server-dotnet/AirwaveLog.Server.csproj \
+            -c Release -r linux-x64 -p:PublishAot=true -o out-aot
+          ls -lh out-aot/airwave-server-dotnet
+          file out-aot/airwave-server-dotnet
+      - name: Run .NET server contract and security test suite
+        run: AIRWAVE_DOTNET_BIN="$PWD/out-aot/airwave-server-dotnet" python -u -m unittest tools/test_dotnet_server.py -v
+      - name: Build C++20 DSP probe
+        run: |
+          cmake -S dsp-core -B dsp-core/build -DBUILD_TESTING=ON
+          cmake --build dsp-core/build -j$(nproc)
+      - name: Install Playwright Chromium
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Run Layer 1 full-stack E2E directly against Native AOT binary
+        run: |
+          if ! python -u tools/e2e_stack_test.py \
+            --server-backend dotnet \
+            --server-bin "$PWD/out-aot/airwave-server-dotnet" \
+            --require-browser -v 2>&1 | tee /tmp/dotnet_aot_e2e.log; then
+            tail -n 12 /tmp/dotnet_aot_e2e.log | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
+      - name: Upload Native AOT server binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: airwave-server-dotnet-linux-x64-aot
+          path: out-aot/airwave-server-dotnet
+
+

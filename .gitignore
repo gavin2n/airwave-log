@@ -1,0 +1,40 @@
+# Build & IDE artifacts
+dsp-core/build/
+build/
+.gradle/
+android/.gradle/
+android/**/build/
+android/local.properties
+android/.idea/
+android/*.iml
+.cxx/
+/rf-decoders-rs/target/
+/server-dotnet/bin/
+/server-dotnet/obj/
+/out-aot/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local runtime data
+/server/data/
+/server-dotnet/data/
+/android/dsp-native/third_party/
+*.db
+*.db-wal
+*.db-shm
+/data/
+
+# OS & misc
+.DS_Store
+Thumbs.db
+*.swp
+.env
+.env.*
+!.env.example
