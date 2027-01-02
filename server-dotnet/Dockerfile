@@ -7,7 +7,7 @@ COPY server-dotnet/ ./server-dotnet/
 RUN RID=$([ "$TARGETARCH" = "arm64" ] && echo "linux-arm64" || echo "linux-x64") \
     && dotnet publish server-dotnet/AirwaveLog.Server.csproj -c Release -r "$RID" -p:PublishAot=true -o /out
 
-FROM mcr.microsoft.com/dotnet/runtime-deps:10.0
+FROM mcr.microsoft.com/dotnet/runtime-deps:11.0
 RUN apt-get update && apt-get install -y --no-install-recommends libsqlite3-0 && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 airwave \
     && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin airwave
