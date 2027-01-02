@@ -2,4 +2,4 @@
 # Airwave Log runs cleanly without these using built-in fallbacks / sidecars.
 # Install when you want full AIS types 1-27 or in-process Whisper re-transcription:
 pyais>=2.10.0
-faster-whisper>=1.1.0
+faster-whisper>=1.2.1
