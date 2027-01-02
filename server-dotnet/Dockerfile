@@ -1,5 +1,5 @@
 # Native AOT single-binary container build for Airwave Log Web Hub (.NET 10)
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends clang zlib1g-dev libsqlite3-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
